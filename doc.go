@@ -2,111 +2,106 @@
 // Use of this source code is governed by a MIT-style
 // license that can be found in the LICENSE file.
 
-// Package cove carries explicit ambient context across [kont] suspension
-// boundaries.
+// Package cove pairs values and [kont] suspensions with explicit context
+// and checks requirements against that context.
 //
-// When a runtime advances a [kont] computation one suspension at a time, each
-// suspended operation may depend on state that lives outside the operation
-// itself, such as dispatch budget, ring capabilities, protocol phase, or
-// buffer-group validity. cove pairs that context with values and suspensions
-// so it stays explicit across asynchronous boundaries instead of travelling
-// through hidden globals or ad-hoc side maps.
+// For example, a worker may have enough budget for only one of two lookups.
+// [StepExprWith] pairs the first lookup with the budget. After its reply,
+// [SuspensionView.ResumeWith] advances to the second lookup and updates the
+// budget. If [CheckSuspension] refuses that lookup, the worker can keep it
+// pending and check again when the budget is replenished.
 //
-// Context is passed explicitly. View operations copy their fields; they do not
-// clone referenced storage or grant additional suspension ownership. Callers
-// keep shared context and requirement operands stable during evaluation and
-// provide any needed concurrency control.
+// # Context and ownership
 //
-// Responsibilities stay split by layer:
+// A [View] pairs a value with context. A [SuspensionView] carries a pointer
+// to a suspension. Copies share referenced storage. Resuming or discarding
+// a suspension through any copy consumes it for all copies. Callers provide
+// synchronization and protect the checked condition through the action.
 //
-//   - [code.hybscloud.com/iox] classifies outcome and progress evidence
-//   - [kont] defines suspension and resumption shape
-//   - [code.hybscloud.com/tempo] supplies observations of caller-owned temporal state
-//   - cove carries and checks explicit context
-//   - [code.hybscloud.com/takt] advances execution without taking ownership of that context
+// The caller decides when to dispatch, retry or abandon an operation.
+// [code.hybscloud.com/tempo] can supply observations of event history.
+// [code.hybscloud.com/takt] dispatches operations and routes completions.
+// [code.hybscloud.com/iox] classifies I/O outcomes. [code.hybscloud.com/sess]
+// describes the exchanges allowed at each protocol endpoint.
 //
-// The package is policy-free: it carries and checks context but never
-// schedules, retries, or dispatches. Kernel mechanics belong to uring, and
-// semantic outcome branching belongs to iox, including
-// [code.hybscloud.com/iox.Classify]. The join point with takt is structural:
-// a contextual carrier exposes the current suspended operation and accepts
-// the matching resumption without transferring ownership of the context to
-// the runner.
+// # Values and requirements
 //
-// Carriers:
+// A [Req] is a predicate on the context. A [ReqExpr] represents its Boolean
+// structure as data. Use [Rule] or [RuleExpr] to name a condition so that
+// [Report] can identify the first failure.
 //
-//   - [View], a focused value paired with ambient context
-//   - [Cmd], a contextual command over [View]
-//   - [SuspensionView], a [kont.Suspension] paired with ambient context
-//   - [World], [StepIndex], [Preorder], [Transition], [Forcing],
-//     [ForcingExpr], [Indexed], and [Relation], step-indexed Kripke evidence over ambient worlds
-//   - [IndexedView] and [IndexedSuspensionView], contextual
-//     observations paired with explicit finite step credit
-//   - [Req] / [ReqExpr], context predicates in closure and data forms
-//   - [Rule] / [RuleExpr] with [Report], named predicates for diagnostics
-//   - [Checked] / [CheckedExpr], requirement-gated values
-//   - [Guarded] / [GuardedExpr], rule-gated values
+// [Guard] and [GuardExpr] pair a value with a requirement. Call
+// [Checked.IntoView] or [CheckedExpr.IntoView] to check it at the point of use.
+// For a named rule, [Guarded.IntoView] and [GuardedExpr.IntoView] return
+// a report alongside the view.
 //
-// Commands:
+// A nil [Req] or a zero [ReqExpr] accepts any context. [ExprAtom] and
+// [ReifyReq] require non-nil predicates. [All], [Any], [ExprAll] and [ExprAny]
+// short-circuit from left to right and retain slices of multiple operands.
+// Leave those elements unchanged while the requirement is in use and
+// keep the context stable during each evaluation.
 //
-//   - [ExtractCmd] returns the focused value as the identity contextual command
-//   - [LiftCmd] lifts a focus-only transform into a contextual command
-//   - [Compose] composes contextual commands through [Extend]
-//   - [Run] applies a command to a concrete [View]
+// # Commands
 //
-// Contextual suspension boundary:
+// [Run] applies a [Cmd] to a view. Use [LiftCmd] to adapt a function
+// that only needs the value. [Compose] combines commands through [Extend],
+// preserving the original context. [ExtractCmd] is the identity command.
 //
-//   - [StepWith] / [StepExprWith] run a kont computation and pair its first suspension with context
-//   - [StepWithIndex] / [StepExprWithIndex] do the same with explicit step credit
-//   - [MapContextSuspension] / [WithContextSuspension] map or replace carried context explicitly
-//   - [SuspensionView.Op] / [SuspensionView.Resume] expose the structural join point consumed by takt
-//   - [SuspensionView.ResumeWith] advances a suspension and evolves context for the next step
-//   - [IndexedSuspensionView.ResumeWith] additionally decrements the step index
-//   - [IndexedSuspensionView.ResumeTo] decrements the index and checks monotone world extension
-//   - [CheckSuspension] / [CheckSuspensionExpr] gate contextualization on a requirement
+// # Stepping a computation
 //
-// Kripke structure:
+// [StepWith] and [StepExprWith] evaluate a computation to its first return
+// or operation. Use [ObserveSuspension] to attach context to an existing
+// suspension. [MapContextSuspension] and [WithContextSuspension] change the
+// context without advancing the computation.
 //
-//   - [World] names the Kripke reading of ambient context
-//   - [Preorder] names world extension, w <= w'
-//   - [DiscreteWorlds] uses Go's == operator on worlds that compare equal to themselves
-//   - [TotalWorlds] relates every pair of worlds
-//   - [Extends] is the package-level world-extension helper
-//   - [Preorder.Extends], [Preorder.ReflexiveAt], and [Preorder.TransitiveAt] expose concrete preorder law checks
-//   - [Transition], [CheckTransition], [CheckForcingTransition], and [CheckInvariantTransition] check concrete world edges
-//   - [Force] / [ForceExpr] construct [Forcing] and [ForcingExpr] evidence with monotonicity checks
-//   - [Relation] is indexed by world, [StepIndex], and value
-//   - [Later] implements the guarded later modality: index zero is trivial; index n+1 checks at n
-//   - [CheckRelation], [WeakenIndexedView], and [WeakenIndexedSuspension] check indexed evidence or weaken finite credit
-//   - [CheckCompletedRelation] checks the final finite-trace relation at a completed indexed frontier
+// A nil [SuspensionView.Suspension] in the returned view marks completion.
+// Both pending and completed steps can return the zero value of A. A nil
+// completed payload yields the zero value of A, and an interface holding
+// a typed nil retains its dynamic type. [SuspensionView.Ask] still returns
+// the carried context on completion.
 //
-// [Step] and [StepExpr] report completion with a nil *[kont.Suspension].
-// [StepWith], [StepExprWith], [SuspensionView.Resume], and
-// [SuspensionView.ResumeWith] report completion with a nil
-// [SuspensionView.Suspension] field in the returned view. A pending step may
-// also return the zero value of A. The completed value follows
-// kont's classifier: a nil payload becomes the zero value of A, and a typed nil
-// inside an interface retains its dynamic type. Nil is a valid completed value
-// for a nilable result type. [SuspensionView.Ask] preserves the carried context
-// after completion.
+// [CheckSuspension] and [CheckSuspensionExpr] test the context even if the
+// suspension is nil. Refusal returns a zero view and leaves the original
+// suspension with its owner. To retry, refresh the context and check again.
+// For independent conditions, step [code.hybscloud.com/tempo.Both] on each
+// matching event and pass its current observation to the check.
 //
-// A refused requirement check leaves the original suspension unconsumed. Keep
-// that handle, refresh context from its owner, and check before the action being
-// authorized. The owner must protect the interval between check and action.
-// For independent temporal conditions, the caller can use [code.hybscloud.com/tempo.Both],
-// step the product on each matching event, and pass its current observation to
-// [CheckSuspension] or [CheckSuspensionExpr].
-// ResumeWith maps context after advancement; its mapper is not a pre-resume
-// guard. ResumeTo checks a supplied world edge without acquiring fresh context.
-// Revocable eligibility is not persistent forcing, and StepIndex is not a clock.
-// Discard consumes continuation control; external requests and resource loans
-// retain their independent completion and release obligations.
+// Inspect [SuspensionView.Op] while pending. Check revocable permissions
+// before acting. [SuspensionView.Resume] takes the reply and preserves
+// the context. [SuspensionView.ResumeWith] maps context after advancement,
+// including completion. Keep the returned successor.
 //
-// Bridge helpers:
+// [SuspensionView.Discard] consumes the suspension. The caller still handles
+// completion of external requests and release of borrowed resources.
 //
-//   - [Step] and [StepExpr] step a computation directly
-//   - [Reify] captures one invocation. [Reflect] shares it when the result is pending.
-//   - [ReifyReq] and [ReflectReq] bridge cove's closure and expression requirements
+// # Step-indexed Kripke evidence
+//
+// A [World] represents a context. A caller-supplied [Preorder] describes
+// how it may change. [CheckTransition] checks a supplied edge. [Force]
+// and [ForceExpr] pair requirements with the order. [Forcing.MonotoneAt]
+// tests preservation of an existing fact along an allowed edge.
+// [CheckForcingTransition] and [CheckInvariantTransition] require an
+// allowed edge and the fact at both endpoints. These are local checks.
+//
+// [IndexedView] and [IndexedSuspensionView] carry finite logical credit.
+// [StepWithIndex] and [StepExprWithIndex] preserve the initial credit.
+// Each indexed resume spends one unit. [IndexedSuspensionView.ResumeTo]
+// checks the supplied world extension before resuming. Callers obtain
+// fresh observations and enforce deadlines separately.
+//
+// A [Relation] pairs a preorder with an [Indexed] predicate on a world,
+// a [StepIndex] and a value. [Later] holds at zero and checks the original
+// relation at n for index n+1. Use [CheckRelation] on an indexed view
+// or [CheckCompletedRelation] with the actual result after completion.
+//
+// # Bridge helpers
+//
+// [Step] and [StepExpr] return a bare suspension, nil on completion.
+// [Reify] captures one invocation. [Reflect] shares it while pending.
+// [ReifyReq] wraps a non-nil predicate as a single atom. [ReflectReq]
+// builds a predicate that evaluates an expression.
+//
+// # Laws
 //
 // The laws below assume pure, total callbacks and stable context. The symbol
 // ≈ denotes observational equality, including for slices and functions.

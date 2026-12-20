@@ -1,25 +1,40 @@
 # cove
 
-Explicit ambient context, requirements, contextual commands, and kont suspension observations. Keep the package small and policy-free; event acquisition, scheduling, retries, and I/O resource retirement belong to its consumers.
+Package cove pairs a value or suspended operation with the context a caller needs to decide whether it may proceed. Start with the [two lookups](README.md#contextual-stepping).
 
-## Contracts
+## Caller decisions
 
-- `View` is a value/context pair. Its algebraic laws assume pure callbacks and stable context; copies share any referenced storage.
-- `Req` treats nil as true. `ReqExpr` has a true zero value; `ExprAtom` and `ReifyReq` require non-nil predicates. Composite constructors retain multiple operands supplied as a slice.
-- Requirement composition evaluates left to right with short circuiting. Bind requirements before the hot path when construction is cold; keep callbacks, context, and borrowed operand storage stable during evaluation.
-- Copying a suspension view does not duplicate the right to resume. Refusal preserves the original handle; resume or discard each held suspension once and retain only the returned successor.
-- Completion is identified by a nil suspension. Completed values, including nil, are valid results. `ResumeWith` maps context after advancement, including terminal return.
-- Kripke helpers check caller-supplied witnesses. `StepIndex` and `Later` express logical approximation; concrete edge checks establish no global law, freshness, deadline, or external resource release.
+- [Choose a requirement](agents/requirements.md) for a Boolean answer, a named failure or a value that needs checking before use.
+- [Resume a pending operation](agents/resume.md) when the current facts allow it. A refused check leaves the original suspension with its owner. All copies share one right to resume or discard it.
+- [Check a world transition](agents/worlds.md) when a fact should persist across steps or a computation has a finite logical bound.
 
-Caller code owns concurrency control and the protected interval between a requirement check and its authorized action. Avoid adding synchronization, copying, or validation that duplicates that contract.
+Keep the context stable from check through action, including during callbacks. The caller owns synchronization, scheduling, retries and resource release. Copies of views share referenced storage.
 
-## Verification
+## Working with the stack
 
-Use Go 1.27+ and black-box tests in `package cove_test`.
+- Use [iox](https://code.hybscloud.com/iox) to interpret I/O status after accounting for progress.
+- Use [kont](https://code.hybscloud.com/kont) to express operations and suspend for their replies.
+- Use [tempo](https://code.hybscloud.com/tempo) to update state from events and observe what holds now.
+- Use [cove](README.md) to check the operation’s requirements against that observation.
+- Use [takt](https://code.hybscloud.com/takt) to dispatch operations and route completions.
+- Use [sess](https://code.hybscloud.com/sess) to specify which peer exchange comes next at each endpoint.
+
+For complex code tasks, use [Koto](https://code.hybscloud.com/Koto) to lift the specification, design and reduce the solution, prove essential properties and compile the supported parts to Go with `code.hybscloud.com`.
+
+## Check the examples
+
+```bash
+go test -run '^ExampleCheckSuspension(_temporal)?$' -v .
+```
+
+## Contributing
+
+Use Go 1.27+ and black-box tests in `package cove_test`. Preserve caller control over synchronization and data ownership. Keep the five READMEs aligned with GoDoc and the examples. See [BENCHMARKS.md](BENCHMARKS.md) for comparable workloads and allocation checks.
 
 ```bash
 make check
 make test
+for arch in amd64 arm64 riscv64 loong64; do
+	GOOS=linux GOARCH="$arch" go build ./...
+done
 ```
-
-Cross-build the CI targets with `GOOS=linux GOARCH=<arch> go build ./...`: amd64, arm64, riscv64, and loong64. Keep the five READMEs consistent with GoDoc and executable examples. Follow [BENCHMARKS.md](BENCHMARKS.md) for comparable workloads, allocation checks, and cost boundaries.

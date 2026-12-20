@@ -71,6 +71,47 @@ func ExampleReflectReq() {
 	// true
 }
 
+// Each turn allows one lookup. The second turn starts with the pending key.
+func ExampleCheckSuspension() {
+	type lookup struct {
+		kont.Phantom[string]
+		key string
+	}
+	get := func(key string) kont.Expr[string] {
+		return kont.ExprPerform(lookup{key: key})
+	}
+	records := map[string]string{"primary": "node-7", "node-7": "192.0.2.7"}
+	resolve := kont.ExprBind(get("primary"), get)
+	address, step := cove.StepExprWith(1, resolve)
+
+	canRead := func(left int) bool { return left > 0 }
+	spend := func(left int) int { return left - 1 }
+	runTurn := func() {
+		for step.Suspension != nil {
+			checked, ok := cove.CheckSuspension(step.Ask(), step.Suspension, canRead)
+			if !ok {
+				return
+			}
+			key := checked.Op().(lookup).key
+			fmt.Println("lookup", key)
+			address, step = checked.ResumeWith(records[key], spend)
+		}
+	}
+
+	runTurn()
+	if step.Suspension != nil {
+		fmt.Println("pending", step.Op().(lookup).key, "budget", step.Ask())
+		step = cove.WithContextSuspension(step, 1)
+		runTurn()
+	}
+	fmt.Println(address, "budget", step.Ask(), "done", step.Suspension == nil)
+	// Output:
+	// lookup primary
+	// pending node-7 budget 0
+	// lookup node-7
+	// 192.0.2.7 budget 0 done true
+}
+
 func ExampleStepExprWith() {
 	type runtime struct{ Budget int }
 	type ping struct{ kont.Phantom[int] }
