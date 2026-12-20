@@ -1,3 +1,5 @@
+# cove
+
 [![Go Reference](https://pkg.go.dev/badge/code.hybscloud.com/cove.svg)](https://pkg.go.dev/code.hybscloud.com/cove)
 [![Benchmarks](https://github.com/hayabusa-cloud/cove/actions/workflows/benchmarks.yml/badge.svg)](https://github.com/hayabusa-cloud/cove/actions/workflows/benchmarks.yml)
 [![Coverage Status](https://codecov.io/gh/hayabusa-cloud/cove/graph/badge.svg)](https://codecov.io/gh/hayabusa-cloud/cove)
@@ -5,31 +7,15 @@
 
 [English](README.md) | [简体中文](README.zh-CN.md) | [Español](README.es.md) | **日本語** | [Français](README.fr.md)
 
-# cove
-
-Go において [kont](https://code.hybscloud.com/kont) のサスペンション境界をまたいで明示的な環境コンテキストを運ぶためのコンテキスト層。
+Go の値や中断中の計算にコンテキストを明示的に関連付けます。
 
 ## 概要
 
-外部ランタイムが、たとえばプロアクター、イベントループ、ディスパッチャのような形で kont
-サスペンションを一つずつ進めるとき、中断された各操作には、操作自体には含まれない状態が必要になることがある。ディスパッチ予算、リングケイパビリティ、プロトコルフェーズ、バッファグループの有効性などである。明示的なコンテキストキャリアがなければ、こうした状態はその場しのぎの副マップや暗黙のグローバル変数に置かれ、合成を壊してしまう。
+Go パッケージ cove は、現在のコンテキストのもとで計算を次のステップに進めてよいかを判定するライブラリです。コンテキストには、たとえばワーカーが今回の処理サイクルであと何回検索できるかを表す整数を使えます。
 
-cove は環境コンテキストを値およびサスペンションと対にすることで、コンテキストが型付き・合成可能なデータとして非同期ステッピング境界を越えて運ばれるようにする。
+プライマリノードのアドレスを調べるには、まずノード名を検索し、その名前をキーにもう一度検索する必要があるとします。1 サイクルに 1 回しか検索できなければ、2 回目の検索は次のサイクルまで待つことになります。
 
-```go
-_, sv := cove.StepExprWith(Runtime{Budget: 8}, computation)
-for sv.Suspension != nil && sv.Ask().Budget > 0 {
-    result := dispatch(sv.Ask(), sv.Op())
-    _, sv = sv.ResumeWith(result, func(r Runtime) Runtime {
-        r.Budget--
-        return r
-    })
-}
-```
-
-ループ終了時に `sv.Suspension != nil` なら、`sv` を保持し、次のディスパッチの前に予算を補充する。
-
-本パッケージはポリシーフリーである。コンテキストの保持と検査のみを行い、スケジューリング・リトライ・ディスパッチは決して行わない。
+[kont](https://code.hybscloud.com/kont) の *サスペンション* は、保留中の操作と、応答を受け取った後に実行する計算の続きを保持します。`cove.SuspensionView` はこのサスペンションに検索の残り回数を関連付けます。残り回数がゼロになっても、ワーカーは 2 回目の検索を保留したまま次のサイクルで回数を補充し、最初の検索を繰り返さずに処理を終えられます。
 
 ## インストール
 
@@ -37,376 +23,245 @@ for sv.Suspension != nil && sv.Ask().Budget > 0 {
 go get code.hybscloud.com/cove
 ```
 
-Go 1.27+ が必要。
+以下の例では `fmt` と `code.hybscloud.com/cove` を使います。サスペンションを扱う例では `code.hybscloud.com/kont` も使います。
 
-## コア型
+## コンテキストを伴うステップ実行
 
-| 型                                                   | 用途                                |
-|-----------------------------------------------------|-----------------------------------|
-| `View[C, A]`                                        | 余モナドキャリア：環境コンテキスト C の下の値 A        |
-| `SuspensionView[C, A]`                              | 環境コンテキストと対になった kont サスペンション       |
-| `World`                                             | 環境コンテキスト型の Kripke 的読み方            |
-| `StepIndex`                                         | ステップ添字観測のための有限近似レベル               |
-| `Preorder[C]`                                       | Kripke 世界拡張関係 `w <= w'` と局所的な法則検査 |
-| `Transition[C]`                                     | 2 つの Kripke 世界の具体的な候補エッジ          |
-| `Forcing[C]` / `ForcingExpr[C]`                     | 世界前順序と単調性チェックを持つ要件                |
-| `Relation[C, A]`                                    | 世界・添字・値に対するステップ添字 Kripke 関係       |
-| `IndexedView[C, A]` / `IndexedSuspensionView[C, A]` | 明示的なステップ credit を持つ文脈観測           |
-| `Req[C]`                                            | C 上の反変述語（クロージャ形式）：`func(C) bool`  |
-| `ReqExpr[C]`                                        | C 上の反変述語（脱関数化形式）                  |
-| `Rule[C]` / `RuleExpr[C]`                           | 診断用 `Report` 付きの名前付き述語            |
-| `Checked[C, A]` / `CheckedExpr[C, A]`               | 要件でゲートされた値                        |
-| `Guarded[C, A]` / `GuardedExpr[C, A]`               | 名前付きルールでゲートされた値                   |
-
-`Ambient` はコンテキスト型パラメータ (C, D) を制約する。`World` は同じ構造制約に Kripke 語彙を与え、`Focus`
-は値型パラメータ (A, B) を制約する。
-
-## 文脈付きステッピング
-
-`StepWith` と `StepExprWith` は kont 計算を評価し、その最初のサスペンションを環境コンテキストと対にする。
-返された `SuspensionView` のコピーは同じ `*kont.Suspension` ポインタを共有する。応答を待つ間はビューを保持できる。
-`Resume` または `ResumeWith` で一度だけ再開するか、`Discard` で破棄する。
-
-`Cont` を直接進めるには `StepWith(ctx, m)` を使う。`Reify(m)` は最初のリターンまたは操作まで計算を進める。
-完了した結果は再利用できる。保留中の結果とそのコピーは同じ一回の実行を共有する。
-`Reflect` を経由する場合も、同じ結果を二度ステップすると panic する。
-繰り返し実行するには、元の再利用可能な `Cont` に毎回 `Reify` を適用する。
+この[実行例](example_test.go#L75)では、どちらのレコードもローカルにあります。`kont.Phantom[string]` は検索の応答の型を宣言します。`kont.ExprBind` によって、最初の応答が 2 回目の検索のキーになります。ワーカーは各レコードを読み取る前に残り回数を確認します。
 
 ```go
-val, sv := cove.StepExprWith(ctx, expr)
-for sv.Suspension != nil {
-    op := sv.Op()
-    result := handle(op)
-    val, sv = sv.Resume(result)
+type lookup struct {
+	kont.Phantom[string]
+	key string
 }
-```
-
-`ResumeWith` は連続するステップの間で、運ばれてきたコンテキストを発展させる。たとえば、予算を減算し、ケイパビリティを更新し、プロトコルフェーズを進められる：
-
-```go
-val, sv = sv.ResumeWith(result, func(r Runtime) Runtime {
-    r.Budget--
-    return r
-})
-```
-
-`MapContextSuspension` と `WithContextSuspension` は、現在のサスペンション前線を変えずに、すでに観測済みのサスペンションに載ったコンテキストを明示的に輸送または置換する：
-
-```go
-sv = cove.MapContextSuspension(sv, func(r Runtime) Runtime {
-    r.Budget += 4
-    return r
-})
-sv = cove.WithContextSuspension(sv, Runtime{Budget: 16})
-```
-
-`Resume` または `ResumeWith` が返したビュー `sv` を使う。計算が完了したとき、このビューの `Suspension` フィールドは nil で、`sv.Ask()` はビューが保持するコンテキストを返す。
-
-cove は kont のステッピング分類を使用する。nil サスペンションが完了を示し、返される値が完了結果となる。nil を許容する型では nil も有効な結果であり、型付き nil を格納したインタフェースはその動的型を保持する。中断中のステップも `A` のゼロ値を返すことがあるため、完了判定にはサスペンションを使う。保持しているコンテキストは変わらない。
-
-`ObserveSuspension` は既存のサスペンションにコンテキストを付与する。このドライバはディスパッチのたびに現在のコンテキストを検査し、
-要件を満たさなければサスペンションを破棄する。ここでの `dispatch` は保留中の操作に対する応答を同期的に返す。
-
-```go
-canRun := func(r Runtime) bool { return r.Budget > 0 }
-val, susp := cove.Step(m)
-for susp != nil {
-    sv, ok := cove.CheckSuspension(currentContext(), susp, canRun)
-    if !ok {
-        susp.Discard()
-        return
-    }
-    val, susp = susp.Resume(dispatch(sv.Ask(), sv.Op()))
+get := func(key string) kont.Expr[string] {
+	return kont.ExprPerform(lookup{key: key})
 }
-complete(val)
-```
+records := map[string]string{"primary": "node-7", "node-7": "192.0.2.7"}
+resolve := kont.ExprBind(get("primary"), get)
+address, step := cove.StepExprWith(1, resolve)
 
-式形式の要件を使うには、`req := cove.ExprAtom(canRun)` を一度構築し、ループ内で
-`cove.CheckSuspensionExpr(currentContext(), susp, req)` を呼ぶ。
-
-`Step` と `StepExpr` はコンテキスト束縛なしで kont の評価器を再エクスポートする。
-
-要件を満たさなければ、所有者は元のサスペンションを保持して後で再確認するか、`Discard` で破棄できる。
-`iox.ErrWouldBlock` の場合、`takt.AdvanceSuspension` と `sess.Advance` は同じサスペンションを返す。
-再試行の前に現在のコンテキストを再確認する。許可した操作を実行するまで、コールバックの再入時も条件が成立するようにする。
-`ResumeWith` のマッパーは完了時も含めて継続を進めた後に実行される。`ResumeTo` は渡された世界エッジを検査するだけで、
-新しい観測の取得や任意の要件の検査は行わない。取り消せる適格性は永続的な forcing ではなく、`StepIndex` は時間ではなく論理的なクレジットである。
-ディスパッチ、継続の進行、外部リソースの解放には別々の契約があり、`Discard` は I/O を完了させない。
-
-独立した時間的条件をそれぞれ `tempo.Residual` を実装する具体型で表し、`tempo.Both` で組み合わせる。呼び出し側は
-該当するイベントごとに `state = state.Step(event)` で状態を更新し、`state.Observe()` を `CheckSuspension` に渡す。
-準備完了の通知と先行処理の完了通知はどちらが先に届いてもよい。計算を再開する時点で、現在の世代が引き続き準備完了状態にあり、
-その世代の完了通知を受け取っている必要がある。
-[時間的な観測の例](temporal_example_test.go) · [tempo](https://code.hybscloud.com/tempo)
-
-## ステップ添字 Kripke 証拠
-
-`cove` はスケジューラ方針を持ち込まずに Kripke 構造を明示できる。`Preorder[C]` は世界拡張を定義し、`Extends`、
-`ReflexiveAt`、`TransitiveAt` の局所検査を提供する。`Transition[C]`、`CheckTransition`、`CheckForcingTransition`、
-`CheckInvariantTransition` は具体的な世界エッジを検査する。`Forcing` は要件をその前順序と対にし、`Relation` は世界・有限
-`StepIndex`・値によって意味的妥当性を添字付ける。
-
-Go の `==` で世界の値どうしを比較でき、各値が自分自身と等しい場合は `DiscreteWorlds` を使う。
-`TotalWorlds` は任意の二つの世界を関連付ける。
-`ForceExpr` は `ReqExpr` 用の `Force` であり、`CheckRelation`、`WeakenIndexedView`、`WeakenIndexedSuspension` は関係検査とステップ
-credit の弱化を明示する。
-
-```go
-type RuntimeWorld struct {
-    Epoch uint64
+canRead := func(left int) bool { return left > 0 }
+spend := func(left int) int { return left - 1 }
+runTurn := func() {
+	for step.Suspension != nil {
+		checked, ok := cove.CheckSuspension(step.Ask(), step.Suspension, canRead)
+		if !ok {
+			return
+		}
+		key := checked.Op().(lookup).key
+		fmt.Println("lookup", key)
+		address, step = checked.ResumeWith(records[key], spend)
+	}
 }
 
-leq := func(w, next RuntimeWorld) bool {
-    return w.Epoch <= next.Epoch
+runTurn()
+if step.Suspension != nil {
+	fmt.Println("pending", step.Op().(lookup).key, "budget", step.Ask())
+	step = cove.WithContextSuspension(step, 1)
+	runTurn()
 }
-_ = cove.Preorder[RuntimeWorld](leq).ReflexiveAt(RuntimeWorld{Epoch: 1})
-_ = cove.Preorder[RuntimeWorld](leq).TransitiveAt(RuntimeWorld{Epoch: 1}, RuntimeWorld{Epoch: 2}, RuntimeWorld{Epoch: 3})
-
-canObserve := cove.Force(leq, func(w RuntimeWorld) bool {
-    return w.Epoch > 0
-})
-_ = canObserve.MonotoneAt(RuntimeWorld{Epoch: 1}, RuntimeWorld{Epoch: 2})
-
-rel := cove.Relate(leq, func(w RuntimeWorld, n cove.StepIndex, value int) bool {
-    return uint64(n) <= w.Epoch && value >= 0
-})
-later := cove.Later(rel)
-_ = later.Holds(RuntimeWorld{Epoch: 8}, 3, 4)
+fmt.Println(address, "budget", step.Ask(), "done", step.Suspension == nil)
 ```
 
-`StepWithIndex` と `StepExprWithIndex` が最初の結果または操作を返す時点では、ステップの残数は初期値のままである。
-再開するたびに残数が 1 減る。`ResumeTo` は後続の世界が現在の世界の拡張であることも検査する。
-このループは残数が 0 なら操作を実行する前に保留中の継続を破棄する。計算が完了したら、
-`CheckCompletedRelation` で最終的な世界と残りのステップ数における戻り値を検査する。
-
-```go
-val, sv := cove.StepExprWithIndex(RuntimeWorld{Epoch: 2}, 2, expr)
-for !sv.Completed() {
-    if sv.Index.IsZero() {
-        sv.Discard()
-        return
-    }
-    result := dispatch(sv.Ask(), sv.Op())
-    next := sv.Ask()
-    next.Epoch++
-    val, sv = sv.ResumeTo(leq, result, next)
-}
-_ = cove.CheckCompletedRelation(sv, val, rel)
+```text
+lookup primary
+pending node-7 budget 0
+lookup node-7
+192.0.2.7 budget 0 done true
 ```
 
-## コマンド
+最初の検索が終わると、`step` はキー `node-7` と残り回数 0 を保持しています。条件を満たさないと `CheckSuspension` はビューのゼロ値を返すため、ワーカーは元の `step` を保持します。`WithContextSuspension` で同じ検索の残り回数を補充できます。最後の応答を受け取ると残り回数は再びゼロになりますが、今度は計算が完了しています。
 
-`Cmd[C, A, B]` は文脈コマンド `View[C, A] -> B` である。`Run` は具体的な `View` にコマンドを適用し、`ExtractCmd` は恒等コマンド、
-`LiftCmd` は焦点値のみに作用する変換を文脈世界へ持ち上げる。ビュー `v` に対し、`Compose(g, f)` は `g(Extend(v, f))` を評価する。
+### ステップの結果を読む
 
-```go
-cmd := cove.Compose(
-    func(v cove.View[Runtime, int]) string {
-        return fmt.Sprintf("budget=%d value=%d", v.Ask().Budget, v.Extract())
-    },
-    cove.LiftCmd[Runtime](func(n int) int { return n + 1 }),
-)
-out := cove.Run(cove.Observe(Runtime{Budget: 8}, 41), cmd)
-_ = out // "budget=8 value=42"
-```
+| 観測結果 | 呼び出し側の処理 |
+|---|---|
+| `step.Suspension == nil` | 返された結果を使います。`step.Ask()` で最終コンテキストも取得できます。 |
+| 操作が保留中で、条件を満たさない | 後で再確認するために元のサスペンションを保持するか、`Discard` で破棄します。 |
+| 操作が保留中で、条件を満たす | `Op()` で操作を確認して処理します。応答を渡して一度だけ再開し、返された次のビューだけを保持します。 |
+
+計算の完了と操作の許可は別々に判定します。`CheckSuspension` と `CheckSuspensionExpr` が調べるのは、サスペンションが nil の場合も、渡されたコンテキストの条件だけです。保留中のステップが `A` のゼロ値を返すこともあります。完了時の結果が nil のときも `A` のゼロ値になります。型付きの nil がインターフェースに入っている場合は、その動的な型が保持されます。
+
+ビューをコピーしても、サスペンションはすべてのコピーで共有されます。いずれかのコピーで再開または破棄すると、ほかのコピーからも使えなくなります。スケジューリングと再試行は呼び出し側が担当します。`Discard` を呼んだ場合も、外部リクエストの完了処理や借りたリソースの返却は別途必要です。
+
+### コンテキストを引き継ぐ
+
+- `StepWith` は `kont.Cont` が結果を返すか、最初の操作を要求するまで実行します。`StepExprWith` は `kont.Expr` に対して同じ処理を行います。コンテキストを付けずにサスペンションを取得するには `Step` または `StepExpr` を使います。
+- `ObserveSuspension` は既存のサスペンションにコンテキストを関連付けます。`MapContextSuspension` はコンテキストを変換し、`WithContextSuspension` は置き換えます。いずれも保留中の操作はそのままです。
+- `Resume` はコンテキストを引き継ぎます。`ResumeWith` はまず計算を進め、その後にコンテキストを変換します。計算が完了するステップでも同様です。再開に許可が必要であれば、**呼び出す前**に確認します。
+
+`Reify` は `Cont` を実行し、最初の結果または操作までの 1 回分の実行を取り出します。完了した結果は再利用できます。操作が保留中の場合は、コピーも `Reflect` を通した計算も同じ 1 回分の実行を共有します。これを 2 回ステップ実行すると panic が発生します。もう一度実行するには、再利用可能な元の計算に対して改めて `Reify` を呼びます。
+
+### 最新の状態を確認する
+
+[イベントの例](temporal_example_test.go)では、第 7 世代が実行可能な状態にあり、かつ同じ世代の前提となる処理が完了している必要があります。どちらのイベントが先に届いても構いません。サスペンションの所有者は [tempo](https://code.hybscloud.com/tempo) の `tempo.Both` で独立した 2 つの条件を組み合わせ、世代が一致するイベントだけを `state = state.Step(event)` で反映し、`state.Observe()` を `CheckSuspension` に渡します。
+
+| イベント | 判断 |
+|---|---|
+| 第 6 世代の前提処理が完了 | 古い完了通知を無視します。 |
+| 第 7 世代の準備が完了 | 同じ世代の完了通知を待ちます。 |
+| 第 7 世代の前提処理が完了 | 引き続き実行可能なら計算を再開し、`42` を得ます。 |
+
+コールバックから再入する場合も、条件を確認してから許可された操作を実行するまで、その条件が保たれるようにします。
+
+I/O 操作では、[takt](https://code.hybscloud.com/takt) に確認済みのビューを直接渡して操作を実行できます。セッションでは、[sess](https://code.hybscloud.com/sess) にビュー内のサスペンションと対応するエンドポイントを渡します。`iox.ErrWouldBlock` の場合、`takt.AdvanceSuspension` と `sess.Advance` は保留中の同じサスペンションを返します。再試行の前に最新の状態で条件を再確認します。応答を待つ間の所有権については[再開のガイド](agents/resume.md)を参照してください。
 
 ## 要件
 
-要件は環境コンテキスト上の述語であり、クロージャ形式とデータ形式の両方が用意されている。どちらの形式も `All`、`Any`、`Not`
-を備え、`True` と `False` はそれぞれ論理積と論理和の単位元となる。
+`Req[C]` は `func(C) bool` 型の述語で、`Need` で評価します。`ReqExpr[C]` は論理式の構造をデータとして保持し、個々の述語には Go の関数を使います。この構造を評価するのが `NeedExpr` です。
 
-**クロージャ形式** (`Req`)：直接的で簡潔。
+| 条件 | 述語 | 式 |
+|---|---|---|
+| すべて成立 | `All` | `ExprAll` |
+| 少なくとも 1 つ成立 | `Any` | `ExprAny` |
+| 否定 | `Not` | `ExprNot` |
+| 常に真、常に偽 | `True`、`False` | `ExprTrue`、`ExprFalse` |
 
-```go
-req := cove.All(
-    cove.Req[Runtime](func(r Runtime) bool { return r.Budget > 0 }),
-    cove.Req[Runtime](func(r Runtime) bool { return r.CanDispatch }),
-)
-ok := cove.Need(runtime, req)
-```
+どちらの形式も左から右へ短絡評価します。空の論理積は真、空の論理和は偽です。複数のオペランドを渡すと、コンストラクターは渡されたスライスを保持します。要件を使う間はその要素を変更しないでください。
 
-**データ形式** (`ReqExpr`) はブール構造を保持する。
+nil の `Req` と `ReqExpr` のゼロ値はどちらも真になります。`ReflectReq` は式を述語に変換します。`ReifyReq` は述語の内部構造を展開せず、1 つの原子として包みます。`ReifyReq` と `ExprAtom` には nil 以外の述語を渡してください。nil の原子を評価すると panic が発生します。
 
-```go
-expr := cove.ExprAll(
-    cove.ExprAtom(func(r Runtime) bool { return r.Budget > 0 }),
-    cove.ExprAtom(func(r Runtime) bool { return r.CanDispatch }),
-)
-ok := cove.NeedExpr(runtime, expr)
-```
+操作に必要な事実を直接表す述語を選びます。結果がまだ分からない段階でも `Not(delivered)` は成立します。拒否が確認できた場合に限って再試行するには、拒否を示す情報が必要です。
 
-コンビネータ：`All`/`ExprAll`（論理積 ∧）、`Any`/`ExprAny`（論理和 ∨）、`Not`/`ExprNot`（否定 ¬）、`True`/`ExprTrue`（⊤）、`False`/`ExprFalse`（⊥）。
+## 条件付きの値
 
-`Pullback` と `ExprPullback` はコンテキスト射に沿って要件を反変に輸送する。`f: C → D` が与えられたとき、`Pullback(req, f)`
-は `Req[D]` を `Req[C]` に写す。`ExprPullback` はブール構造を保存し、`ExprNot`、`ExprAll`、`ExprAny` に対して分配する。
-
-### Req と ReqExpr の使い分け
-
-述語を直接使うには `Req` を、ブール構造を保持するには `ReqExpr` を使う。どちらも一度構築して再利用できる。
-入力が変わり得る場合は、実行の直前に要件を再評価する。
-
-`delivered` が受領通知の有無を調べるなら、配信結果が未確定の間も `Not(delivered)` は真になる。
-拒否が確認された場合に限って再試行するには、専用の述語が必要になる。
-
-`ReflectReq(expr)` で式を `Req` として評価できる。`ReifyReq(req)` は非 nil の述語を一つの `ExprAtom` に包む。
-`Need(ctx, nil)` は真を返す。制約のない式には `ExprTrue[C]()` を使う。`NeedExpr(ctx, ReifyReq[C](nil))` は panic する。
-
-## ゲート付き値
-
-`Guard` は値とひとつの要件を対にする。`IntoView` は、環境コンテキストがその要件を満たす場合に限り `View` を返す：
+パケットを送るには、残り回数があり、かつ送信が許可されている必要があります。`Pullback` は整数に対する判定をコンテキストの残り回数フィールドに適用できるようにします。`Guard` は両方の要件をまとめてパケットに関連付け、`IntoView` は値を使う時点でその要件を確認します。
 
 ```go
-checked := cove.Guard(canDispatch, payload)
-if view, ok := checked.IntoView(runtime); ok {
-    _ = view.Extract()
+type access struct {
+	Budget  int
+	Enabled bool
+}
+positive := func(n int) bool { return n > 0 }
+funded := cove.Pullback(positive, func(a access) int { return a.Budget })
+enabled := func(a access) bool { return a.Enabled }
+send := cove.All(funded, enabled)
+packet := cove.Guard(send, "packet")
+
+ctx := access{Budget: 1}
+fmt.Println(cove.Need(ctx, send)) // false
+ctx.Enabled = true
+if v, ok := packet.IntoView(ctx); ok {
+	fmt.Println(v.Extract()) // packet
 }
 ```
 
-`GuardRule` は名前付きルールと `Report` による診断を追加する：
+どの条件を満たさなかったかを示すには、`Require` または `RequireExpr` で各条件に名前を付けます。`CheckRules` と `CheckRulesExpr` は最初の失敗で評価を止めます。この例では残り回数の確認に成功し、2 番目のルールが失敗として報告されます。
 
 ```go
-rule := cove.Require("budget", func(r Runtime) bool { return r.Budget > 0 })
-guarded := cove.GuardRule(rule, payload)
-if view, report := guarded.IntoView(runtime); report.OK() {
-    _ = view.Extract()
+type access struct {
+	Budget  int
+	Enabled bool
 }
+funded := cove.ExprAtom(func(a access) bool { return a.Budget > 0 })
+enabled := cove.ExprAtom(func(a access) bool { return a.Enabled })
+ctx := access{Budget: 1}
+fmt.Println(cove.NeedExpr(ctx, cove.ExprAll(funded, enabled))) // false
+
+budget := cove.RequireExpr("budget", funded)
+permission := cove.RequireExpr("permission", enabled)
+report := cove.CheckRulesExpr(ctx, budget, permission)
+fmt.Println(report.Failed, report.Checked) // permission 2
 ```
 
-`CheckRules` と `CheckRulesExpr` は複数のルールを順に評価し、最初の失敗で停止する：
+`Guard` は `Checked` を返します。`GuardRule` は `Guarded` を返し、その `IntoView` の成否は `report.OK()` で確認できます。どちらも失敗時はビューのゼロ値を返します。`GuardExpr` と `GuardRuleExpr` はそれぞれ対応する式形式を受け取ります。
+
+`MapChecked` と `MapGuarded` は値を直ちに変換し、条件は評価せずに保持します。`PullbackChecked` と `PullbackGuarded` はコンテキストを適合させます。これらの関数には `Expr` 版もあります。[要件の選び方](agents/requirements.md)も参照してください。
+
+## ビューの操作
+
+`Observe(ctx, value)` は `View[C, A]` を作ります。`Ask` はコンテキストを、`Extract` は値を読み取ります。`Map` と `Replace` は返すビューの値を変更し、`MapContext` と `WithContext` はコンテキストを変更します。ビューのコピーは参照先のメモリを共有します。
+
+## コマンド
+
+`Cmd[C, A, B]` は `View[C, A]` を読み取り、型 `B` の値を返します。`LiftCmd` は値だけを必要とする関数をコマンドに変換します。`Compose(format, increment)` では最初に値を 1 増やし、その新しい値と元の残り回数を使って文字列を組み立てます。
 
 ```go
-report := cove.CheckRules(runtime, budgetRule, permRule)
-if !report.OK() {
-    // report.Failed は成立しなかった最初のルール名を示す
+v := cove.Observe(8, 41)
+increment := cove.LiftCmd[int](func(n int) int { return n + 1 })
+format := func(v cove.View[int, int]) string {
+	return fmt.Sprintf("budget=%d value=%d", v.Ask(), v.Extract())
 }
+fmt.Println(cove.Run(v, cove.Compose(format, increment))) // budget=8 value=42
 ```
 
-Expr 形式の診断経路も、`CheckRulesExpr` と `GuardRuleExpr` によって同じ形で提供される：
+## ステップ添字付き Kripke モデル
+
+コンテキストにどのような変化を許すかを記述するときは、コンテキストを一つの *世界* とみなします。`Preorder` は世界の間の反射的かつ推移的な関係を定めます。たとえば、バージョン番号は同じままか増加するものとします。
 
 ```go
-type Runtime struct{ Budget int }
-
-runtime := Runtime{Budget: 1}
-payload := "packet"
-exprRule := cove.RequireExpr("budget", cove.ExprAtom(func(r Runtime) bool {
-    return r.Budget > 0
-}))
-report := cove.CheckRulesExpr(runtime, exprRule)
-if !report.OK() {
-    return
-}
-guardedExpr := cove.GuardRuleExpr(exprRule, payload)
-if view, report := guardedExpr.IntoView(runtime); report.OK() {
-    _ = view.Extract()
-}
+order := cove.Preorder[int](func(w, next int) bool { return w <= next })
+started := cove.Force(order, func(w int) bool { return w > 0 })
+edge := cove.Transition[int]{Before: 0, After: 1}
+fmt.Println(cove.CheckTransition(order, edge))          // true
+fmt.Println(started.MonotoneAt(0, 1))                   // true
+fmt.Println(cove.CheckForcingTransition(started, edge)) // false
 ```
 
-Expr 形式の対応物：`GuardExpr`、`GuardRuleExpr`、`CheckedExpr`、`GuardedExpr`。Map および Pullback ヘルパー：`MapChecked`、
-`MapGuarded`、`PullbackChecked`、`PullbackGuarded`（およびその Expr バリアント）。
+0 から 1 への遷移は許されます。`MonotoneAt` が確認するのは含意です。バージョン 0 では `started` が偽なので、引き継ぐべき事実はありません。`CheckForcingTransition` は遷移が許され、**かつ**遷移の前後で事実が成立することを求めます。`CheckInvariantTransition` は前順序と述語を受け取って同じ判定を行います。`ForceExpr` は前順序と要件の式を組み合わせます。
 
-## View 操作
+`ReflexiveAt` と `TransitiveAt` が調べるのは指定した入力だけです。モデル全体の法則は別途示す必要があります。`DiscreteWorlds` は Go の等値比較を使うため、すべての世界が自分自身と等しくなければなりません。`TotalWorlds` はすべての世界の組を許します。取り消される可能性のある許可は、その都度確認します。
 
-固定した C と純粋なコールバックの下で、`View[C, A]` は後述する環境余モナドの構造を持つ。キャリアは直積 C × A、`Extract`（ε）は値を射影し、`Duplicate`（δ）は観察を焦点値として埋め込む：
+### 再開回数を制限する
+
+`StepIndex` は経過時間とは独立した論理上の残りステップ数です。`StepWithIndex` と `StepExprWithIndex` は、計算がすぐに戻る場合も含め、最初の観測ではステップを消費しません。再開するたびに 1 ステップを消費します。この例では残りがゼロなら保留中の読み取りを破棄します。`ResumeTo` は指定した次の世界が現在の世界の拡張であることも確認します。
 
 ```go
-v := cove.Observe(ctx, value)
-v.Ask()       // 環境コンテキスト (π₁)
-v.Extract()   // 焦点値 (ε = π₂)
+type readVersion struct{ kont.Phantom[int] }
+order := cove.Preorder[int](func(w, next int) bool { return w <= next })
+expr := kont.ExprPerform(readVersion{})
+value, step := cove.StepExprWithIndex(2, 1, expr)
+for !step.Completed() {
+	if step.Index.IsZero() {
+		step.Discard()
+		return
+	}
+	version := step.Ask()
+	value, step = step.ResumeTo(order, version, version+1)
+}
+valid := cove.Relate(order, func(w int, n cove.StepIndex, v int) bool {
+	return 0 <= v && v <= w && n <= cove.StepIndex(w-v)
+})
+fmt.Println(value, step.Ask(), step.Index)                   // 2 3 0
+fmt.Println(cove.CheckCompletedRelation(step, value, valid)) // true
 ```
 
-変換：`Map`（`A` 上の関手持ち上げ）、`MapContext`（`C` 上の関手持ち上げ）、`Replace`（値の置換）、`WithContext`（コンテキストの置換）。
+読み取りはバージョン 2 を返し、世界はバージョン 3 に進み、残りステップ数はゼロになります。この関係では、読み取ったバージョンが非負で、現在のバージョンからその値を引いた差が `n` 以上であることを求めます。`CheckCompletedRelation` は、最終的な世界と添字で渡された値を検査します。計算が実際に返した結果を渡してください。
 
-`Duplicate` と `Extend` の法則は、安定したコンテキストと純粋な全域関数を前提とする。`≈` は観測的同値を表す。[Go のテスト](view_test.go)
-
-| 法則 | 等式 |
-| --- | --- |
-| 余単位律 | `Duplicate(v).Extract() ≈ v` |
-| 拡張恒等律 | `Extend(v, ExtractCmd) ≈ v` |
-| 結合律 | `Extend(Extend(v, f), g) ≈ Extend(v, Compose(g, f))` |
-
-`Extend` は文脈拡張演算子である：`f: W(C, A) → B` が与えられたとき、環境コンテキストを保存しつつ `f` を
-`W(C, A) → W(C, B)` に持ち上げる。`g: W(C, B) → D` との間に誘導されるコマンド合成は `g ∘ Extend(f)` である。
-
-## エコシステムにおける位置
-
-| パッケージ      | 担当領域                           | 圏論的側面               |
-|------------|--------------------------------|---------------------|
-| `kont`     | エフェクト操作、ハンドラ、サスペンションと再開        | 代数 / 自由モナド / 畳み込み   |
-| `tempo`    | 時間的な状態遷移と観測                             | ムーア機械 / 同期積             |
-| **`cove`** | **サスペンション境界をまたぐ環境コンテキスト**      | **余代数 / 余モナド / 展開** |
-| `takt`     | プロアクターディスパッチ、ステップ実行とランナー観測     | 余モデル（ハンドラの双対）       |
-| `uring`    | カーネル I/O：SQE/CQE、リング管理、バッファリング | —                   |
-| `iox`      | アウトカム代数とエラーセマンティクス             | —                   |
+`CheckRelation` は `IndexedView` を検査します。`WeakenIndexedView` と `WeakenIndexedSuspension` では、添字を維持するか小さくできます。`Later(r)` は添字ゼロで常に成立し、添字 `n+1` では `r` を添字 `n` で検査します。[遷移のガイド](agents/worlds.md)と[添字付きのテスト](kripke_test.go)も参照してください。
 
 ## 形式的構造
 
-固定した C と純粋な全域コールバックの下で、`View[C, A]` は環境余モナド (Uustalu & Vene 2008) となる。キャリアは C × A、余単位は ε = π₂（`Extract`）、余乗法は δ(c, a) = (c, (c, a))（`Duplicate`）。`Extend` は coKleisli 拡張を実装する。等式は安定したコンテキストにおける観測的等価性を表し、値や関数が Go で比較可能であることは要求しない。
+コンテキストの型 `C` を固定すると、`View[C, A]` は環境コモナド `W_C(A) = C × A` をなします。余単位 `ε = π₂` は値を取り出します。`Duplicate` は `δ(c, a) = (c, (c, a))` を実装します。`Extend(v, f)` は元のコンテキストと `f(v)` を組にします。これにより、`ExtractCmd` を恒等射とする coKleisli 合成 `Compose(g, f)(v) ≈ g(Extend(v, f))` が得られます。
 
-`Req[C]` は述語を表し、`ReqExpr[C]` は不透明な関数を原子とするブール構文を保持する。述語と射影が純粋な場合、`Pullback` は f: C → D による反変写像 f* を実装する。`ExprPullback` はブール構造を保存する：f*(p ∧ q) = f*(p) ∧ f*(q)、f*(¬p) = ¬f*(p)。評価中に訪れた各原子に対して射影を呼び出す場合がある。
+[ビューの法則](view_test.go)はコンテキストが安定し、コールバックがすべての入力で定義された純粋関数であることを前提とします。`≈` は観測同値を表し、スライスや関数など Go で直接比較できない値にも使えます。
 
-kont はエフェクトを伴う計算と再開操作を提供し、cove はその境界を観測・検査するためのコンテキストを保持する。事実の取得、同期、実行およびリソースの寿命管理は呼び出し側が担当する。
+| 法則 | 等式 |
+|---|---|
+| 余単位律 | `Duplicate(v).Extract() ≈ v` |
+| 恒等律 | `Extend(v, ExtractCmd) ≈ v` |
+| 結合律 | `Extend(Extend(v, f), g) ≈ Extend(v, Compose(g, f))` |
 
-複合要件は左から右へ短絡評価される。`All`、`Any`、`ExprAll`、`ExprAny` はスライスで渡された複数のオペランドを保持するため、使用中はそのストレージを変更しない。View のコピーは参照先のストレージを共有する。`ExprAtom` と `ReifyReq` には非 nil の述語を渡す。
+射影 `f: C → D` によって、`D` 上の要件を `C` 上に引き戻せます。述語と射影が純粋なら `Need(c, Pullback(p, f)) == Need(f(c), p)` が成立します。`ExprPullback` は `ExprAll`、`ExprAny`、`ExprNot` に対して分配されます。評価が到達する原子ごとに射影を呼び出すことがあります。
 
-`ReqExpr` はブール合成をデータとして表現し、葉の述語は Go 関数のまま保持する。評価はこの構造を解釈して実行される。`ReifyReq` は不透明な述語を原子として包む操作であり、クロージャから構文を抽出したり、実行を自動的に特殊化したりはしない。
+## 対応環境
 
-## 実用レシピ
-
-完全な文脈依存計算は通常、三つの段階を経る：要件を宣言し、その要件で値をゲートし、最後に具体的な文脈の下で結果を観測する。
-
-```go
-// 1. 環境文脈に対する要件を宣言する。
-type Caps struct{ CanSubmit, HasToken bool }
-req := cove.All(
-    func(c Caps) bool { return c.CanSubmit },
-    func(c Caps) bool { return c.HasToken },
-)
-
-// 2. その要件で値をゲートする。これで Checked[Caps, T] が生成される。
-checked := cove.Guard(req, payload)
-
-// 3. 具体的なコンテキストで要件を確認してから値を使う。
-if view, ok := checked.IntoView(Caps{CanSubmit: true, HasToken: true}); ok {
-	_ = view.Extract()
-}
-```
-
-`Pullback` を用いると、ある文脈上で定義された要件を別の文脈上で動作するように適応できる（`Pullback(req, f)`、`f: D → C`）。
-`MapChecked` と `MapGuarded` は述語を再検査することなく、値レベルの変換を通してゲート済みの値を運ぶ。`All` + `Pullback` +
-`Guard` の組み合わせは、下流パッケージが特定の文脈型と結合することなく、型付きの能力チェックを構築するための手段である。
-
-## 性能測定
-
-[ベンチマークガイド](BENCHMARKS.md)では、ご自身の環境で比較するためのワークロード、測定コマンド、アロケーションの測定範囲を説明しています。
+パッケージ cove は Go のみで実装されており、Go 1.27 以降が必要です。[ベンチマークガイド](BENCHMARKS.md)では、負荷の設定、計測コマンド、メモリ割り当ての計測範囲について説明しています。
 
 ## 参考文献
 
-- John C. Reynolds. 1972. Definitional Interpreters for Higher-Order Programming Languages. In *Proc. ACM Annual
-  Conference (ACM '72)*. 717–740. https://doi.org/10.1145/800194.805852
-- Tarmo Uustalu and Varmo Vene. 2008. Comonadic Notions of Computation. *Electronic Notes in Theoretical Computer
-  Science* 203, 5 (June 2008), 263–284. https://doi.org/10.1016/j.entcs.2008.05.029
-- Tomas Petricek, Dominic Orchard, and Alan Mycroft. 2014. Coeffects: A Calculus of Context-Dependent Computation. In
-  *Proc. 19th ACM SIGPLAN International Conference on Functional Programming (ICFP '14)*.
-  123–135. https://tomasp.net/academic/papers/structural/coeffects-icfp.pdf
-- Marco Gaboardi, Shin-ya Katsumata, Dominic Orchard, Flavien Breuvart, and Tarmo Uustalu. 2016. Combining Effects and
-  Coeffects via Grading. In *Proc. 21st ACM SIGPLAN International Conference on Functional Programming (ICFP '16)*.
-  476–489. https://doi.org/10.1145/2951913.2951939
-- Jonathan Immanuel Brachthäuser, Philipp Schuster, and Klaus Ostermann. 2020. Effects as Capabilities: Effect Handlers
-  and Lightweight Effect Polymorphism. *Proc. ACM on Programming Languages* 4, OOPSLA (Nov. 2020), Article 126, 30
-  pages. https://se.cs.uni-tuebingen.de/publications/brachthaeuser20effekt.pdf
-- Daniel Gratzer, G. A. Kavvos, Andreas Nuyts, and Lars Birkedal. 2021. Multimodal Dependent Type Theory. *Logical
-  Methods in Computer Science* 17, 3 (2021), Paper 11, 67 pages. https://doi.org/10.46298/lmcs-17(3:11)2021
-- Wenhao Tang, Leo White, Stephen Dolan, Daniel Hillerström, Sam Lindley, and Anton Lorenzen. 2025. Modal Effect Types.
-  *Proc. ACM Program. Lang.* 9, OOPSLA1 (Apr. 2025), Article 120, 1130–1157. https://arxiv.org/abs/2407.11816
-- Wenhao Tang and Sam Lindley. 2026. Rows and Capabilities as Modal Effects. *Proc. ACM Program. Lang.* 10, POPL (Jan.
-  2026), 923–950. https://arxiv.org/abs/2507.10301
-
-## プラットフォームサポート
-
-`cove` はこのモジュール内の純粋 Go パッケージである。プラットフォーム固有ファイルや build tag はなく、必要条件は Go 1.27+ のみ。
+- John C. Reynolds. 1972. Definitional Interpreters for Higher-Order Programming Languages. In *Proc. ACM Annual Conference (ACM '72)*. 717–740. <https://doi.org/10.1145/800194.805852>
+- Tarmo Uustalu and Varmo Vene. 2008. Comonadic Notions of Computation. *Electronic Notes in Theoretical Computer Science* 203, 5 (June 2008), 263–284. <https://doi.org/10.1016/j.entcs.2008.05.029>
+- Tomas Petricek, Dominic Orchard, and Alan Mycroft. 2014. Coeffects: A Calculus of Context-Dependent Computation. In *Proc. 19th ACM SIGPLAN International Conference on Functional Programming (ICFP '14)*. 123–135. <https://tomasp.net/academic/papers/structural/coeffects-icfp.pdf>
+- Marco Gaboardi, Shin-ya Katsumata, Dominic Orchard, Flavien Breuvart, and Tarmo Uustalu. 2016. Combining Effects and Coeffects via Grading. In *Proc. 21st ACM SIGPLAN International Conference on Functional Programming (ICFP '16)*. 476–489. <https://doi.org/10.1145/2951913.2951939>
+- Jonathan Immanuel Brachthäuser, Philipp Schuster, and Klaus Ostermann. 2020. Effects as Capabilities: Effect Handlers and Lightweight Effect Polymorphism. *Proc. ACM on Programming Languages* 4, OOPSLA (Nov. 2020), Article 126, 30 pages. <https://se.cs.uni-tuebingen.de/publications/brachthaeuser20effekt.pdf>
+- Daniel Gratzer, G. A. Kavvos, Andreas Nuyts, and Lars Birkedal. 2021. Multimodal Dependent Type Theory. *Logical Methods in Computer Science* 17, 3 (2021), Paper 11, 67 pages. <https://doi.org/10.46298/lmcs-17(3:11)2021>
+- Wenhao Tang, Leo White, Stephen Dolan, Daniel Hillerström, Sam Lindley, and Anton Lorenzen. 2025. Modal Effect Types. *Proc. ACM Program. Lang.* 9, OOPSLA1 (Apr. 2025), Article 120, 1130–1157. <https://arxiv.org/abs/2407.11816>
+- Wenhao Tang and Sam Lindley. 2026. Rows and Capabilities as Modal Effects. *Proc. ACM Program. Lang.* 10, POPL (Jan. 2026), 923–950. <https://arxiv.org/abs/2507.10301>
 
 ## ライセンス
 
-MIT ライセンス。詳細は [LICENSE](LICENSE) を参照。
+MIT ライセンスです。詳しくは [LICENSE](LICENSE) を参照してください。
 
 ©2026 [Hayabusa Cloud Co., Ltd.](https://code.hybscloud.com)
