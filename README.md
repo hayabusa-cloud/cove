@@ -11,23 +11,37 @@ Explicit context for values and suspended computations in Go.
 
 ## Overview
 
-Package cove is a Go library for checking whether the current context allows a computation to take its next step. The context can be as simple as the number of lookups a worker has left in its turn.
+`cove` is a Go package for checking whether the current context allows you to use a value or resume a computation. You define the conditions and can recheck them as the context changes.
 
-Finding the address of the primary node takes two lookups. The first returns the node’s name, and the second uses that name to find its address. If the worker gets one lookup per turn, the second lookup has to wait.
+Suppose a worker can read only one record per turn. To find the primary node’s address, it first looks up `primary` and gets the node name `node-7`. The worker now has the key to the address record, but no reads left.
 
-A [kont](https://code.hybscloud.com/kont) *suspension* holds a pending operation and the computation that will continue when its reply arrives. A `cove.SuspensionView` pairs that suspension with the remaining budget. When the budget runs out, the worker can keep the second lookup, replenish the budget on its next turn and finish without repeating the first lookup.
+A [kont](https://code.hybscloud.com/kont) suspension holds the pending lookup and the computation waiting for its reply. `step.View` pairs that suspension with the remaining read budget. On the next turn, `WithContext(1)` returns a new view of the same lookup with one read available. The worker can now fetch the address for `node-7`.
 
 ## Installation
+
+The root package has no imports.
 
 ```bash
 go get code.hybscloud.com/cove
 ```
 
-The examples use `fmt`, `code.hybscloud.com/cove` and, for suspensions, `code.hybscloud.com/kont`.
+For the lookup example, add `step`. This also adds its dependency `kont`.
+
+```bash
+go get code.hybscloud.com/cove/step
+```
+
+Each Go snippet is a separate function body. Import `fmt`, `code.hybscloud.com/cove`, its subpackages `expr`, `step`, and `world`, and `code.hybscloud.com/kont` as needed. See the [migration guide](agents/migration.md) for changes since v0.2.1.
+
+Run the examples from the repository root.
+
+```bash
+go test -timeout=120s -run '^Example' ./...
+```
 
 ## Contextual stepping
 
-In this [executable example](example_test.go#L75), both records are available locally. `kont.Phantom[string]` declares the reply type of a lookup. `kont.ExprBind` makes the first reply the key for the second lookup. The worker checks its budget before reading either record.
+In the [two-lookup example](step/example_test.go), `kont.Phantom[string]` specifies the reply type. `kont.ExprBind` passes the first reply to `get` as the next key. `PendingIf` checks the budget before each local read.
 
 ```go
 type lookup struct {
@@ -38,30 +52,25 @@ get := func(key string) kont.Expr[string] {
 	return kont.ExprPerform(lookup{key: key})
 }
 records := map[string]string{"primary": "node-7", "node-7": "192.0.2.7"}
-resolve := kont.ExprBind(get("primary"), get)
-address, step := cove.StepExprWith(1, resolve)
+address, pending := step.StartExpr(1, kont.ExprBind(get("primary"), get))
 
 canRead := func(left int) bool { return left > 0 }
 spend := func(left int) int { return left - 1 }
 runTurn := func() {
-	for step.Suspension != nil {
-		checked, ok := cove.CheckSuspension(step.Ask(), step.Suspension, canRead)
-		if !ok {
-			return
-		}
-		key := checked.Op().(lookup).key
+	for pending.PendingIf(canRead) {
+		key := pending.Op().(lookup).key
 		fmt.Println("lookup", key)
-		address, step = checked.ResumeWith(records[key], spend)
+		address, pending = pending.ResumeWith(records[key], spend)
 	}
 }
 
 runTurn()
-if step.Suspension != nil {
-	fmt.Println("pending", step.Op().(lookup).key, "budget", step.Ask())
-	step = cove.WithContextSuspension(step, 1)
+if !pending.Completed() {
+	fmt.Println("pending", pending.Op().(lookup).key, "budget", pending.Ctx)
+	pending = pending.WithContext(1)
 	runTurn()
 }
-fmt.Println(address, "budget", step.Ask(), "done", step.Suspension == nil)
+fmt.Println(address, "budget", pending.Ctx, "done", pending.Completed())
 ```
 
 ```text
@@ -71,62 +80,25 @@ lookup node-7
 192.0.2.7 budget 0 done true
 ```
 
-After the first lookup, `step` holds the key `node-7` and a budget of zero. `CheckSuspension` returns a zero view on refusal, so the worker keeps `step`. `WithContextSuspension` gives that same lookup a fresh budget. The final reply leaves zero budget again, but this time the computation is complete.
+Both turns end with zero budget. After the first, `Completed()` is `false`, so the worker saves the new view with `pending = pending.WithContext(1)`. After the second, `Completed()` is `true`. Use this flag to recognize a result, even when it is zero or `nil`.
 
-### Reading a step
+Across all copies, you can resume or discard a suspension only once. `ResumeWith` resumes first, then updates the context even on completion. Keep only the returned view.
 
-| Observation | Caller action |
-|---|---|
-| `step.Suspension == nil` | Use the returned result. `step.Ask()` still gives the final context. |
-| Pending and the check fails | Retain the original suspension for a later check or call `Discard` to abandon it. |
-| Pending and the check passes | Inspect `Op()` and handle the operation. Resume once with its reply and keep only the returned successor. |
+Use `step.Match` to inspect an operation. With exclusive access, `step.Answer` computes and delivers a typed reply using a pure local function.
 
-Check completion separately from permission. `CheckSuspension` and `CheckSuspensionExpr` test only the supplied context, even for a nil suspension. A pending step may return the zero value of `A`. A completed nil payload also yields the zero value of `A`, and an interface holding a typed nil retains its dynamic type.
-
-Copies of a view share one suspension. Resuming or discarding any copy consumes it for all copies. The caller decides when to dispatch or retry. After `Discard`, the caller still has to handle outstanding I/O and return borrowed resources.
-
-### Carrying context
-
-- `StepWith` runs a `kont.Cont` to its first return or operation. `StepExprWith` does the same for a `kont.Expr`. Use `Step` or `StepExpr` for the bare suspension.
-- `ObserveSuspension` attaches context to an existing handle. `MapContextSuspension` transforms that context and `WithContextSuspension` replaces it. All three preserve the pending operation.
-- `Resume` keeps the context. `ResumeWith` advances first, then maps the context, including on the final return. Check any permission needed to resume **before** calling it.
-
-`Reify` captures one run of a `Cont` up to its first return or operation. A completed result is reusable. A pending result shares one invocation across copies and through `Reflect`. Stepping it twice panics. For another run, call `Reify` again on the original reusable computation.
-
-### Checking current facts
-
-In the [event example](temporal_example_test.go), generation 7 must be ready and its prerequisite must have completed. Either event can arrive first. The owner uses `tempo.Both` from [tempo](https://code.hybscloud.com/tempo) to track the two conditions independently. It filters events by generation, updates the state with `state = state.Step(event)` and passes `state.Observe()` to `CheckSuspension`.
-
-| Event | Decision |
-|---|---|
-| Completion for generation 6 | Ignore the stale receipt. |
-| Generation 7 becomes ready | Keep waiting for its receipt. |
-| Completion for generation 7 | If still ready, resume and obtain `42`. |
-
-Protect the checked condition through the action it authorizes, including callback reentry.
-
-For I/O, [takt](https://code.hybscloud.com/takt) can dispatch a checked view directly. For a session, [sess](https://code.hybscloud.com/sess) takes the underlying suspension and its endpoint. On `iox.ErrWouldBlock`, `takt.AdvanceSuspension` and `sess.Advance` return the same pending handle. Check fresh facts before retrying. The [resumption guide](agents/resume.md) covers ownership while waiting for a reply.
+For a reply you already have, `step.ResumeIf` checks whether delivery is allowed. `step.ResumeWhen` also distinguishes waiting from final refusal. If delivery is refused, you keep both the suspension and the reply. See [resuming an operation](agents/resume.md).
 
 ## Requirements
 
-A `Req[C]` is a predicate `func(C) bool`. `Need` evaluates it. A `ReqExpr[C]` stores the Boolean structure as data and leaves the individual predicates as Go functions. `NeedExpr` evaluates that structure.
+A `Req[C]` is a predicate on a context. Call it as `req(ctx)` or `cove.Need(ctx, req)`. A `Cmd` that returns `bool` is a requirement on a view. `All` and `Any` short-circuit from left to right. The predicate returned by `All[C]()` always yields `true`. The one returned by `Any[C]()` always yields `false`.
 
-| Condition | Predicate | Expression |
-|---|---|---|
-| All hold | `All` | `ExprAll` |
-| At least one holds | `Any` | `ExprAny` |
-| Negation | `Not` | `ExprNot` |
-| Always or never | `True`, `False` | `ExprTrue`, `ExprFalse` |
+Keep borrowed operand slices unchanged. A `nil` predicate or an unset `expr.Req` is invalid, even in a branch that evaluation would skip. Specify a fallback with `OrDefault` for predicates or `expr.OrDefault` for trees.
 
-Both forms short-circuit from left to right. An empty conjunction passes and an empty disjunction fails. With several operands, the constructors retain the supplied slice. Keep its elements unchanged while the requirement is in use.
-
-A nil `Req` and the zero `ReqExpr` both pass. `ReflectReq` turns an expression into a predicate. `ReifyReq` wraps a predicate as a single opaque atom. Supply non-nil predicates to `ReifyReq` and `ExprAtom`. Evaluating a nil atom panics.
-
-Choose a predicate that expresses the fact you need. `Not(delivered)` also holds while the outcome is unknown. A retry that requires confirmed rejection needs evidence of rejection.
+The [bridge example](bridge_test.go) uses `kont.Reify` and `kont.Reflect` to change a computation’s representation. A predicate built with `expr.Atom` and `Predicate()` checks two budgets for the same reply. Only the second check succeeds, so the computation resumes once.
 
 ## Gated values
 
-A worker may send a packet only if it has budget and permission. `Pullback` adapts an integer check to the budget field of the worker’s context. `Guard` pairs the packet with the combined requirement. `IntoView` checks it at the point of use.
+Sending a packet requires both budget and permission. `Pullback` reuses an integer predicate on the `Budget` field. `Guard` stores the combined requirement with the packet. `IntoView` checks it when you need the value.
 
 ```go
 type access struct {
@@ -147,35 +119,42 @@ if v, ok := packet.IntoView(ctx); ok {
 }
 ```
 
-To explain a refusal, name the conditions with `Require` or `RequireExpr`. `CheckRules` and `CheckRulesExpr` stop at the first failure. Here the budget check passes, so the report names the second rule.
+`GuardRule` keeps a named rule with the value. `MapChecked` and `MapGuarded` transform the value immediately. Use `ApplyIf` to skip the work when a check fails. See [choosing a requirement](agents/requirements.md).
+
+### Expression trees and named rules
+
+Use `expr.Fold` to [inspect every node](expr/req_test.go). `Predicate()` returns a function that evaluates the original tree. For repeated checks, [`expr.Compile`](expr/compile_test.go) preserves evaluation order and short-circuiting without retaining the operand slices. Both forms share the predicates and their captured data.
 
 ```go
 type access struct {
 	Budget  int
 	Enabled bool
 }
-funded := cove.ExprAtom(func(a access) bool { return a.Budget > 0 })
-enabled := cove.ExprAtom(func(a access) bool { return a.Enabled })
+funded := expr.Atom(func(a access) bool { return a.Budget > 0 })
+enabled := expr.Atom(func(a access) bool { return a.Enabled })
 ctx := access{Budget: 1}
-fmt.Println(cove.NeedExpr(ctx, cove.ExprAll(funded, enabled))) // false
+allowed := expr.Compile(expr.All(funded, enabled))
+fmt.Println(allowed(ctx)) // false
 
-budget := cove.RequireExpr("budget", funded)
-permission := cove.RequireExpr("permission", enabled)
-report := cove.CheckRulesExpr(ctx, budget, permission)
+budget := cove.Require("budget", funded.Predicate())
+permission := cove.Require("permission", enabled.Predicate())
+report := cove.CheckRules(ctx, budget, permission)
 fmt.Println(report.Failed, report.Checked) // permission 2
 ```
 
-`Guard` returns a `Checked` value. `GuardRule` returns a `Guarded` value whose `IntoView` reports success through `report.OK()`. Both return a zero view on failure. `GuardExpr` and `GuardRuleExpr` accept the corresponding expression forms.
-
-`MapChecked` and `MapGuarded` transform the value immediately and preserve the condition without evaluating it. `PullbackChecked` and `PullbackGuarded` adapt the context. These helpers also have `Expr` variants. See the [requirement guide](agents/requirements.md).
+Here the budget check passes and the permission check fails. `CheckRules` reports the first failure and counts both checks. Use `AppendFailures` to collect every failure in order.
 
 ## View operations
 
-`Observe(ctx, value)` creates a `View[C, A]`. `Ask` reads the context and `Extract` reads the value. `Map` and `Replace` change the value in the returned view. `MapContext` and `WithContext` change the context. Copies share any referenced storage.
+`Observe(ctx, value)` creates a `View[C, A]`. `Ask` reads the context and `Extract` reads the value. The type constraints `Ambient` for `C` and `Focus` for `A` accept any Go type.
+
+`Map` and `Replace` change only the value in the returned view. `MapContext` and `WithContext` change only the context. In the [packet example](example_test.go), `MapContext` computes the available space and `Map` computes the payload size. Copies share referenced storage.
 
 ## Commands
 
-A `Cmd[C, A, B]` reads a `View[C, A]` and returns a `B`. `LiftCmd` adapts a function that needs only the value. In `Compose(format, increment)`, the increment runs first and the formatter sees the new value with the original budget.
+A `Cmd[C, A, B]` takes a `View[C, A]` and returns a `B`. Call it as `cmd(v)` or `cove.Run(v, cmd)`. `LiftCmd` adapts a function that needs only the value.
+
+`Compose(format, increment)` runs `increment` first, then passes `42` and the original budget of `8` to `format`.
 
 ```go
 v := cove.Observe(8, 41)
@@ -186,50 +165,82 @@ format := func(v cove.View[int, int]) string {
 fmt.Println(cove.Run(v, cove.Compose(format, increment))) // budget=8 value=42
 ```
 
-## Step-indexed Kripke evidence
+## Act now, wait, or stop
 
-Treat a context as a *world* when you need to describe which changes are allowed. A `Preorder` specifies a reflexive, transitive relation between worlds. For example, a version may stay the same or increase.
+`Decide(ready, possible)` checks `ready` first. Success gives `Permit`, the only decision that authorizes action. Otherwise, `possible` returns `true` to leave the attempt open (`Hold`, the zero value) or `false` to rule out any remaining opportunity (`Reject`). Here a packet can be sent only at tick 3.
 
 ```go
-order := cove.Preorder[int](func(w, next int) bool { return w <= next })
-started := cove.Force(order, func(w int) bool { return w > 0 })
-edge := cove.Transition[int]{Before: 0, After: 1}
-fmt.Println(cove.CheckTransition(order, edge))          // true
-fmt.Println(started.MonotoneAt(0, 1))                   // true
-fmt.Println(cove.CheckForcingTransition(started, edge)) // false
+type slot = cove.View[int, int]
+check := cove.Decide(
+	func(v slot) bool { return v.Ctx == v.Value },
+	func(v slot) bool { return v.Ctx <= v.Value },
+)
+for now := 2; now <= 4; now++ {
+	switch check(cove.Observe(now, 3)) {
+	case cove.Hold:
+		fmt.Println(now, "wait")
+	case cove.Permit:
+		fmt.Println(now, "send")
+	case cove.Reject:
+		fmt.Println(now, "expired")
+	}
+}
 ```
 
-The transition from 0 to 1 is allowed. `MonotoneAt` checks an implication. Since `started` was false at 0, there was no fact to preserve. `CheckForcingTransition` requires an allowed transition **and** the fact at both endpoints. `CheckInvariantTransition` applies the same test to an order and a predicate. `ForceExpr` pairs an order with a requirement expression.
+```text
+2 wait
+3 send
+4 expired
+```
 
-`ReflexiveAt` and `TransitiveAt` check specific inputs. Establish the general laws for your model separately. `DiscreteWorlds` uses Go equality, so every world must compare equal to itself. `TotalWorlds` permits every pair. A permission that can be revoked needs a fresh check.
+`Conjoin` stops at the first `Reject` and `Disjoin` at the first `Permit`. Both continue after `Hold`.
 
-### Limiting resumptions
+At tick 0, credit starting at tick 1 gives `Hold` and permission expiring at tick 1 gives `Permit`. `Conjoin` returns `Hold`. If you [intersect the intervals](example_test.go) before deciding, the empty intersection gives `Reject` immediately.
 
-`StepIndex` counts logical credit independently of elapsed time. `StepWithIndex` and `StepExprWithIndex` preserve all credit on the first observation, even for an immediate return. Each resume spends one unit. This worker discards a pending read if it has no credit left. `ResumeTo` also checks that the supplied next world extends the current one.
+`Choose` runs just the selected branch. `ApplyWhen` runs a command only on `Permit`. Use `ExplainAll` or `ExplainAny` to [identify the decisive check](example_test.go) in one pass.
+
+In the [event example](temporal_example_test.go), the caller filters out stale events. `RefreshAfter` advances the [tempo](https://code.hybscloud.com/tempo) state and updates the view from the new observation, preserving both concrete types. Keep the observation valid through the action and recheck if it changes. The caller schedules retries and releases resources held by accepted operations.
+
+## Step-indexed Kripke evidence
+
+A world is a context that can change according to a rule. In `world.Preorder[C]`, `C` is the context type. Its constraint, `cove.World`, accepts any Go type. You supply a reflexive, transitive relation that defines the allowed changes. Here a version number can stay the same or increase.
+
+```go
+order := world.Preorder[int](func(w, next int) bool { return w <= next })
+started := world.Force(order, func(w int) bool { return w > 0 })
+edge := world.Transition[int]{Before: 0, After: 1}
+fmt.Println(order.Extends(edge.Before, edge.After))       // true
+fmt.Println(started.Holds(edge.Before))                   // false
+fmt.Println(started.MonotoneAt(edge.Before, edge.After))  // true
+fmt.Println(started.HoldsAcross(edge.Before, edge.After)) // false
+```
+
+`MonotoneAt` checks whether a true requirement would stay true along this transition. At version 0, `started` is false, so the implication holds. `HoldsAcross` requires an allowed transition and a true requirement at both ends.
+
+For [bounded resumption](agents/worlds.md), `world.Frontier` binds a single preorder. Read the remaining number of resumptions from `f.Point().Index`. The initial observation is free. Before dispatch, use `CanResumeTo` to check the transition without spending credit. Each successful `ResumeTo` spends one unit, including the final reply.
 
 ```go
 type readVersion struct{ kont.Phantom[int] }
-order := cove.Preorder[int](func(w, next int) bool { return w <= next })
-expr := kont.ExprPerform(readVersion{})
-value, step := cove.StepExprWithIndex(2, 1, expr)
-for !step.Completed() {
-	if step.Index.IsZero() {
-		step.Discard()
+order := world.Preorder[int](func(w, next int) bool { return w <= next })
+at := world.Point[int]{World: 2, Index: 1}
+value, f := world.StartExpr(order, at, kont.ExprPerform(readVersion{}))
+for !f.Completed() {
+	p := f.Ask()
+	if !f.CanResumeTo(p.World + 1) {
+		f.Discard()
 		return
 	}
-	version := step.Ask()
-	value, step = step.ResumeTo(order, version, version+1)
+	value, f = f.ResumeTo(p.World, p.World+1)
 }
-valid := cove.Relate(order, func(w int, n cove.StepIndex, v int) bool {
-	return 0 <= v && v <= w && n <= cove.StepIndex(w-v)
+valid := world.Relate(order, func(v world.IndexedView[int, int]) bool {
+	w, n := v.Ctx.World, v.Ctx.Index
+	return 0 <= v.Value && v.Value <= w && n <= kont.StepIndex(w-v.Value)
 })
-fmt.Println(value, step.Ask(), step.Index)                   // 2 3 0
-fmt.Println(cove.CheckCompletedRelation(step, value, valid)) // true
+fmt.Println(value, f.Point().World, f.Point().Index) // 2 3 0
+fmt.Println(valid.CheckCompleted(f, value))          // true
 ```
 
-The read returns version 2, the world advances to 3 and no credit remains. The relation requires the result to be a nonnegative version at least `n` versions behind the current one. `CheckCompletedRelation` checks the value you supply at the final world and index. Pass the actual result.
-
-`CheckRelation` tests an `IndexedView`. `WeakenIndexedView` and `WeakenIndexedSuspension` allow an equal or smaller index. `Later(r)` holds at zero and checks `r` at `n` for index `n+1`. See the [transition guide](agents/worlds.md) and [indexed tests](kripke_test.go).
+Here the operation reads version 2 and completes at version 3 with no credit left. Pass the actual result and the final `world.Frontier` from the same computation to `CheckCompleted`.
 
 ## Formal structure
 
@@ -243,7 +254,7 @@ The [view laws](view_test.go) assume stable context and pure, total callbacks. T
 | Identity | `Extend(v, ExtractCmd) ≈ v` |
 | Associativity | `Extend(Extend(v, f), g) ≈ Extend(v, Compose(g, f))` |
 
-A projection `f: C → D` pulls a requirement on `D` back to one on `C`. For pure predicates and projections, `Need(c, Pullback(p, f)) == Need(f(c), p)`. `ExprPullback` distributes over `ExprAll`, `ExprAny` and `ExprNot`. It may call the projection once per visited atom.
+A projection `f: C → D` pulls a requirement on `D` back to one on `C`. For pure predicates and projections, `Pullback(p, f)(c) == p(f(c))`. `expr.Pullback` distributes over `expr.All`, `expr.Any`, and `expr.Not`. It applies the projection once per visited atom.
 
 ## Platform support
 

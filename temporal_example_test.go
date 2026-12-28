@@ -8,6 +8,7 @@ import (
 	"fmt"
 
 	"code.hybscloud.com/cove"
+	"code.hybscloud.com/cove/step"
 	"code.hybscloud.com/kont"
 	"code.hybscloud.com/tempo"
 )
@@ -33,7 +34,16 @@ const (
 	temporalStopped
 )
 
-func (s temporalLife) Observe() bool { return s == temporalLive }
+func (s temporalLife) Observe() cove.Decision {
+	switch s {
+	case temporalLive:
+		return cove.Permit
+	case temporalStopped:
+		return cove.Reject
+	default:
+		return cove.Hold
+	}
+}
 
 func (s temporalLife) Step(e temporalEvent) temporalLife {
 	if s == temporalStopped {
@@ -67,21 +77,25 @@ func (s temporalEvidence) Step(e temporalEvent) temporalEvidence {
 	return s
 }
 
-// temporalValue is a pure synthetic operation; it has no external resource.
+// temporalValue is a pure synthetic operation with no external resource.
 type temporalValue struct {
 	kont.Phantom[int]
 	input int
 }
 
-func ExampleCheckSuspension_temporal() {
+type progress = tempo.Pair[cove.Decision, temporalEvidence]
+
+func ExampleDecide_temporal() {
 	const generation = 7
 	state := tempo.Both(temporalIdle, temporalEvidence{}).Step(temporalArm)
-	// The calculation can run when this generation is ready and its prerequisite has completed.
-	canRun := func(obs tempo.Pair[bool, temporalEvidence]) bool { return obs.Left && obs.Right.done }
-	_, susp := cove.Step(kont.Perform(temporalValue{input: 41}))
-	_, allowed := cove.CheckSuspension(state.Observe(), susp, canRun)
-	fmt.Println("allowed after arming:", allowed)
-
+	// Until expiry or cancellation, both facts can still become true.
+	admit := cove.Decide(
+		func(v cove.View[progress, temporalValue]) bool {
+			return v.Ctx.Left == cove.Permit && v.Ctx.Right.done
+		},
+		func(v cove.View[progress, temporalValue]) bool { return v.Ctx.Left != cove.Reject },
+	)
+	_, pending := step.Start(state.Observe(), kont.Perform(temporalValue{input: 41}))
 	events := []struct {
 		generation uint64
 		kind       temporalEvent
@@ -90,28 +104,32 @@ func ExampleCheckSuspension_temporal() {
 		{generation, temporalReady},
 		{generation, temporalComplete},
 	}
-	// The owner processes events and resumes the suspension serially.
+	// The owner checks and acts serially on this generation.
 	for _, event := range events {
 		if event.generation != generation {
 			fmt.Println("ignored event for generation", event.generation)
 			continue
 		}
-		state = state.Step(event.kind)
-		obs := state.Observe()
-		checked, ok := cove.CheckSuspension(obs, susp, canRun)
+		state, pending = cove.RefreshAfter(state, event.kind, pending)
+		op, ok := step.Match[temporalValue](pending)
 		if !ok {
-			fmt.Println("ready:", obs.Left, "prerequisite complete:", obs.Right.done)
-			continue
+			panic("expected temporalValue")
 		}
-		op := checked.Op().(temporalValue)
-		result, next := checked.Resume(op.input + 1)
-		fmt.Println("result:", result, "completed:", next.Suspension == nil)
-		return
+		switch admit(op) {
+		case cove.Hold:
+			fmt.Println("waiting for prerequisite")
+		case cove.Reject:
+			pending.Discard()
+			return
+		case cove.Permit:
+			result, next := pending.Resume(op.Value.input + 1)
+			fmt.Println("result:", result, "completed:", next.Completed())
+			return
+		}
 	}
-	susp.Discard()
+	pending.Discard()
 	// Output:
-	// allowed after arming: false
 	// ignored event for generation 6
-	// ready: true prerequisite complete: false
+	// waiting for prerequisite
 	// result: 42 completed: true
 }

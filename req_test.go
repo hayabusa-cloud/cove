@@ -5,127 +5,79 @@
 package cove_test
 
 import (
+	"slices"
 	"testing"
 
 	"code.hybscloud.com/cove"
 )
 
-func TestNeedAllAnyNot(t *testing.T) {
-	reqA := func(v int) bool { return v > 0 }
-	reqB := func(v int) bool { return v%2 == 0 }
-	reqBudget := func(v struct{ Budget int }) bool { return v.Budget > 0 }
-
-	if !cove.Need(2, cove.All(reqA, reqB)) {
-		t.Fatal("all should pass")
+func TestRequirements(t *testing.T) {
+	positive := func(n int) bool { return n > 0 }
+	even := func(n int) bool { return n%2 == 0 }
+	one := []cove.Req[int]{positive}
+	allOne, anyOne := cove.All(one...), cove.Any(one...)
+	clear(one)
+	if !cove.All[int]()(1) || cove.Any[int]()(1) || !allOne(1) || anyOne(-1) {
+		t.Fatal("list identities")
 	}
-	if cove.Need(1, cove.All(reqA, reqB)) {
-		t.Fatal("all should fail")
+	if !cove.Need(0, cove.OrDefault(nil, cove.True[int]())) || cove.Need(0, cove.OrDefault(positive, cove.True[int]())) {
+		t.Fatal("optional predicate default")
 	}
-	if !cove.Need(1, cove.Any(reqA, reqB)) {
-		t.Fatal("any should pass")
+	calls := 0
+	count := func(n int) bool { calls++; return even(n) }
+	all, anyOf := cove.All(positive, count), cove.Any(positive, count)
+	if all(-2) || !anyOf(1) || calls != 0 {
+		t.Fatal("no short circuit")
 	}
-	if !cove.Need(1, cove.Not(reqB)) {
-		t.Fatal("not should pass")
+	if !all(2) || all(3) || !anyOf(-2) || anyOf(-3) || calls != 4 {
+		t.Fatal("predicate order")
 	}
-	if !cove.Need(10, nil) {
-		t.Fatal("nil req should be true")
-	}
-	if !cove.Need(10, cove.True[int]()) {
-		t.Fatal("true req should be true")
-	}
-	if cove.Need(10, cove.False[int]()) {
-		t.Fatal("false req should be false")
-	}
-	if !cove.Need(struct{ Budget int }{Budget: 2}, cove.Pullback(reqA, func(v struct{ Budget int }) int { return v.Budget })) {
-		t.Fatal("pullback should preserve requirement meaning")
-	}
-	if cove.Need(struct{ Budget int }{}, cove.Pullback(reqBudget, func(v struct{ Budget int }) struct{ Budget int } { return v })) {
-		t.Fatal("pullback should fail when projected requirement fails")
-	}
-	if all := cove.All[int](nil, reqA, nil); cove.Need(1, all) != cove.Need(1, reqA) {
-		t.Fatal("all should collapse nil requirements")
-	}
-	if any := cove.Any[int](nil, reqA, nil); !cove.Need(-1, any) {
-		t.Fatal("any should treat nil requirements as satisfied terms")
+	length := func(s string) int { return len(s) }
+	if cove.Pullback(cove.Not(even), length)("ab") || !cove.Pullback(cove.Not(even), length)("a") {
+		t.Fatal("projection")
 	}
 }
 
-func TestAllEdgeCases(t *testing.T) {
-	if got := cove.All[int](); !cove.Need(0, got) {
-		t.Fatal("all zero should be true")
+func TestMissingPolicy(t *testing.T) {
+	type v = cove.View[int, int]
+	yes, no := cove.True[int](), cove.False[int]()
+	allow := cove.True[v]()
+	skip := cove.False[v]()
+	f := v.Extract
+	for name, build := range map[string]func(){
+		"need":             func() { cove.Need(0, nil) },
+		"run":              func() { cove.Run[int, int, int](v{}, nil) },
+		"all":              func() { cove.All(no, nil) },
+		"any":              func() { cove.Any(yes, nil) },
+		"not":              func() { cove.Not[int](nil) },
+		"fallback":         func() { cove.OrDefault(yes, nil) },
+		"require":          func() { cove.Require[int]("check", nil) },
+		"literal":          func() { cove.CheckRule(0, cove.Rule[int]{}) },
+		"rule predicate":   func() { cove.Rule[int]{}.Req() },
+		"guard":            func() { cove.Guard[int](nil, 0) },
+		"rule guard":       func() { cove.GuardRule(cove.Rule[int]{}, 0) },
+		"projection":       func() { cove.Pullback[int](yes, nil) },
+		"lift":             func() { cove.LiftCmd[int, int, int](nil) },
+		"compose":          func() { cove.Compose[int, int](f, nil) },
+		"pullback command": func() { cove.PullbackCmd[int](f, nil) },
+		"join":             func() { cove.Combine[int, int, int, int, int](f, f, nil) },
+		"apply":            func() { cove.ApplyIf[int, int, int](v{}, skip, nil) },
+		"possible":         func() { cove.Decide(allow, nil) },
+		"ready":            func() { cove.Decide(nil, allow) },
+	} {
+		t.Run(name, func(t *testing.T) { expectPanic(t, build) })
 	}
-	reqA := func(v int) bool { return v > 0 }
-	if got := cove.All(reqA); !cove.Need(1, got) {
-		t.Fatal("all single should pass")
-	}
-	if got := cove.All[int](nil, nil); !cove.Need(0, got) {
-		t.Fatal("all nil-only should be true")
-	}
-
-	reqB := func(v int) bool { return v%2 == 0 }
-	reqC := func(v int) bool { return v < 100 }
-	three := cove.All(reqA, reqB, reqC)
-	if !cove.Need(2, three) {
-		t.Fatal("all three should pass for 2")
-	}
-	if cove.Need(-1, three) {
-		t.Fatal("all three should fail for -1")
-	}
-	if cove.Need(3, three) {
-		t.Fatal("all three should fail for 3 (not even)")
-	}
-
-	threeWithNils := cove.All[int](nil, reqA, nil, reqB, nil, reqC)
-	if !cove.Need(2, threeWithNils) {
-		t.Fatal("all three with nils should pass for 2")
-	}
-}
-
-func TestAnyEdgeCases(t *testing.T) {
-	if got := cove.Any[int](); cove.Need(0, got) {
-		t.Fatal("any zero should be false")
-	}
-	reqA := func(v int) bool { return v > 0 }
-	if got := cove.Any(reqA); !cove.Need(1, got) {
-		t.Fatal("any single should pass")
-	}
-	if got := cove.Any[int](nil); !cove.Need(0, got) {
-		t.Fatal("any single nil should be true")
-	}
-	if got := cove.Any[int](nil, nil); !cove.Need(0, got) {
-		t.Fatal("any nil-only should be true")
-	}
-
-	reqB := func(v int) bool { return v%2 == 0 }
-	reqC := func(v int) bool { return v == 7 }
-	three := cove.Any(reqA, reqB, reqC)
-	if !cove.Need(7, three) {
-		t.Fatal("any three should pass for 7")
-	}
-	if !cove.Need(-2, three) {
-		t.Fatal("any three should pass for -2 (even)")
-	}
-	if cove.Need(-3, three) {
-		t.Fatal("any three should fail for -3")
-	}
-
-	threeWithNils := cove.Any[int](nil, reqA, nil, reqB, nil, reqC)
-	if !cove.Need(-3, threeWithNils) {
-		t.Fatal("any with nil terms should pass even when all non-nil terms fail")
+	if rep := cove.CheckRules(0, cove.Require("first", no), cove.Rule[int]{}); rep.Checked != 1 || rep.FailedRule() != "first" {
+		t.Fatal(rep)
 	}
 }
 
-func TestPullbackNil(t *testing.T) {
-	got := cove.Pullback[int, int](nil, func(v int) int { return v })
-	if got != nil {
-		t.Fatal("pullback nil should return nil")
-	}
-}
-
-func TestNotNil(t *testing.T) {
-	got := cove.Not[int](nil)
-	if cove.Need(0, got) {
-		t.Fatal("not nil should be false")
+func TestRulePredicate(t *testing.T) {
+	calls := 0
+	rule := cove.Require("positive", func(n int) bool { calls++; return n > 0 })
+	req := rule.Req()
+	if calls != 0 || rule.Match(0) || !req(1) || calls != 2 {
+		t.Fatalf("expected one check per call, got %d", calls)
 	}
 }
 
@@ -170,20 +122,6 @@ func TestCheckRuleUnnamedFailureStillFails(t *testing.T) {
 	}
 }
 
-func TestRuleReqAndMatch(t *testing.T) {
-	r := cove.Require("positive", func(v int) bool { return v > 0 })
-	req := r.Req()
-	if !cove.Need(1, req) {
-		t.Fatal("rule.Req should return the underlying requirement")
-	}
-	if !r.Match(1) {
-		t.Fatal("rule.Match should pass for 1")
-	}
-	if r.Match(-1) {
-		t.Fatal("rule.Match should fail for -1")
-	}
-}
-
 func TestCheckRulesAllPass(t *testing.T) {
 	r1 := cove.Require("positive", func(v int) bool { return v > 0 })
 	r2 := cove.Require("even", func(v int) bool { return v%2 == 0 })
@@ -209,4 +147,36 @@ func TestRuleErrorError(t *testing.T) {
 	if named.Error() != "positive" {
 		t.Fatalf("named RuleError should render as its name, got %q", named.Error())
 	}
+}
+
+func expectPanic(t *testing.T, f func()) (got any) {
+	t.Helper()
+	defer func() {
+		got = recover()
+		if got == nil {
+			t.Fatal("expected panic")
+		}
+	}()
+	f()
+	return nil
+}
+
+func TestAppendFailures(t *testing.T) {
+	calls := 0
+	check := func(n int) bool { calls++; return n > 0 }
+	positive := cove.Require("positive", check)
+	rules := []cove.Rule[int]{positive, cove.Require("present", cove.True[int]()), {Check: check}, positive}
+	dst := make([]cove.RuleError, 1, 4)
+	dst[0] = "previous"
+	got := cove.AppendFailures(dst, 0, rules...)
+	if !slices.Equal(got, []cove.RuleError{"previous", "positive", "cove: unnamed rule", "positive"}) || &got[0] != &dst[0] || calls != 3 {
+		t.Fatal(got, calls)
+	}
+	if first := cove.CheckRules(0, rules...); first.Failed != got[1] || first.Checked != 1 {
+		t.Fatal(first)
+	}
+	if cove.AppendFailures(nil, 1, rules...) != nil || cove.AppendFailures(nil, 0) != nil {
+		t.Fatal("no failures")
+	}
+	expectPanic(t, func() { cove.AppendFailures(nil, 0, positive, cove.Rule[int]{}) })
 }

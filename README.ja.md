@@ -11,23 +11,37 @@ Go の値や中断中の計算にコンテキストを明示的に関連付け�
 
 ## 概要
 
-Go パッケージ cove は、現在のコンテキストのもとで計算を次のステップに進めてよいかを判定するライブラリです。コンテキストには、たとえばワーカーが今回の処理サイクルであと何回検索できるかを表す整数を使えます。
+`cove` は、現在のコンテキストで値を使ってよいか、計算を再開してよいかを判定する Go パッケージです。判定条件は呼び出し側で定義し、コンテキストが変わるたびに同じ条件で再判定できます。
 
-プライマリノードのアドレスを調べるには、まずノード名を検索し、その名前をキーにもう一度検索する必要があるとします。1 サイクルに 1 回しか検索できなければ、2 回目の検索は次のサイクルまで待つことになります。
+ワーカーが 1 サイクルに 1 件だけレコードを読み取れるとします。プライマリノードのアドレスを調べるために、まず `primary` を検索してノード名 `node-7` を取得します。これでアドレスを調べるためのキーがわかりますが、すでにこのサイクルの読み取り上限に達しています。
 
-[kont](https://code.hybscloud.com/kont) の *サスペンション* は、保留中の操作と、応答を受け取った後に実行する計算の続きを保持します。`cove.SuspensionView` はこのサスペンションに検索の残り回数を関連付けます。残り回数がゼロになっても、ワーカーは 2 回目の検索を保留したまま次のサイクルで回数を補充し、最初の検索を繰り返さずに処理を終えられます。
+[kont](https://code.hybscloud.com/kont) の中断オブジェクトは、保留中の検索とその結果を待つ計算を保持します。`step.View` はこのオブジェクトと残りの読み取り回数を組にします。次のサイクルで `WithContext(1)` を呼び出すと、同じ検索を保留したまま、残り回数を 1 回に設定した新しいビューが返ります。これでワーカーは `node-7` をキーにアドレスを取得できます。
 
 ## インストール
+
+ルートパッケージは他のパッケージをインポートしません。
 
 ```bash
 go get code.hybscloud.com/cove
 ```
 
-以下の例では `fmt` と `code.hybscloud.com/cove` を使います。サスペンションを扱う例では `code.hybscloud.com/kont` も使います。
+検索の例を試すには、`step` とその依存先の `kont` をまとめてインストールします。
 
-## コンテキストを伴うステップ実行
+```bash
+go get code.hybscloud.com/cove/step
+```
 
-この[実行例](example_test.go#L75)では、どちらのレコードもローカルにあります。`kont.Phantom[string]` は検索の応答の型を宣言します。`kont.ExprBind` によって、最初の応答が 2 回目の検索のキーになります。ワーカーは各レコードを読み取る前に残り回数を確認します。
+Go のコード例はそれぞれ独立した関数の本体です。必要に応じて `fmt`、`code.hybscloud.com/cove` とそのサブパッケージ `expr`、`step`、`world`、および `code.hybscloud.com/kont` をインポートしてください。v0.2.1 からの変更点は[移行ガイド](agents/migration.md)を参照してください。
+
+リポジトリのルートで次のコマンドを実行すると、各例を確認できます。
+
+```bash
+go test -timeout=120s -run '^Example' ./...
+```
+
+## コンテキストに応じたステップ実行
+
+[2 回の検索を行う例](step/example_test.go)では、`kont.Phantom[string]` で応答の型を指定します。`kont.ExprBind` は最初の応答を次のキーとして `get` に渡します。ローカルのレコードを読む前に、その都度 `PendingIf` で残り回数を確認します。
 
 ```go
 type lookup struct {
@@ -38,30 +52,25 @@ get := func(key string) kont.Expr[string] {
 	return kont.ExprPerform(lookup{key: key})
 }
 records := map[string]string{"primary": "node-7", "node-7": "192.0.2.7"}
-resolve := kont.ExprBind(get("primary"), get)
-address, step := cove.StepExprWith(1, resolve)
+address, pending := step.StartExpr(1, kont.ExprBind(get("primary"), get))
 
 canRead := func(left int) bool { return left > 0 }
 spend := func(left int) int { return left - 1 }
 runTurn := func() {
-	for step.Suspension != nil {
-		checked, ok := cove.CheckSuspension(step.Ask(), step.Suspension, canRead)
-		if !ok {
-			return
-		}
-		key := checked.Op().(lookup).key
+	for pending.PendingIf(canRead) {
+		key := pending.Op().(lookup).key
 		fmt.Println("lookup", key)
-		address, step = checked.ResumeWith(records[key], spend)
+		address, pending = pending.ResumeWith(records[key], spend)
 	}
 }
 
 runTurn()
-if step.Suspension != nil {
-	fmt.Println("pending", step.Op().(lookup).key, "budget", step.Ask())
-	step = cove.WithContextSuspension(step, 1)
+if !pending.Completed() {
+	fmt.Println("pending", pending.Op().(lookup).key, "budget", pending.Ctx)
+	pending = pending.WithContext(1)
 	runTurn()
 }
-fmt.Println(address, "budget", step.Ask(), "done", step.Suspension == nil)
+fmt.Println(address, "budget", pending.Ctx, "done", pending.Completed())
 ```
 
 ```text
@@ -71,62 +80,25 @@ lookup node-7
 192.0.2.7 budget 0 done true
 ```
 
-最初の検索が終わると、`step` はキー `node-7` と残り回数 0 を保持しています。条件を満たさないと `CheckSuspension` はビューのゼロ値を返すため、ワーカーは元の `step` を保持します。`WithContextSuspension` で同じ検索の残り回数を補充できます。最後の応答を受け取ると残り回数は再びゼロになりますが、今度は計算が完了しています。
+どちらのサイクルも終了時の残り回数はゼロです。1 回目は `Completed()` が `false` を返すので、ワーカーは `pending = pending.WithContext(1)` で新しいビューを保存します。2 回目は `Completed()` が `true` を返します。結果がゼロ値や `nil` の場合も、このフラグで結果を使えるかどうかを判断できます。
 
-### ステップの結果を読む
+コピーがいくつあっても、同じ中断オブジェクトを再開または破棄できるのは一度だけです。`ResumeWith` は計算を再開してからコンテキストを更新します。計算が完了したときも同様です。以降は返されたビューだけを使います。
 
-| 観測結果 | 呼び出し側の処理 |
-|---|---|
-| `step.Suspension == nil` | 返された結果を使います。`step.Ask()` で最終コンテキストも取得できます。 |
-| 操作が保留中で、条件を満たさない | 後で再確認するために元のサスペンションを保持するか、`Discard` で破棄します。 |
-| 操作が保留中で、条件を満たす | `Op()` で操作を確認して処理します。応答を渡して一度だけ再開し、返された次のビューだけを保持します。 |
+操作を調べるには `step.Match` を使います。中断オブジェクトを排他的に扱える場合は、`step.Answer` でローカルの純粋関数を使い、型の合う応答を計算して渡せます。
 
-計算の完了と操作の許可は別々に判定します。`CheckSuspension` と `CheckSuspensionExpr` が調べるのは、サスペンションが nil の場合も、渡されたコンテキストの条件だけです。保留中のステップが `A` のゼロ値を返すこともあります。完了時の結果が nil のときも `A` のゼロ値になります。型付きの nil がインターフェースに入っている場合は、その動的な型が保持されます。
-
-ビューをコピーしても、サスペンションはすべてのコピーで共有されます。いずれかのコピーで再開または破棄すると、ほかのコピーからも使えなくなります。スケジューリングと再試行は呼び出し側が担当します。`Discard` を呼んだ場合も、外部リクエストの完了処理や借りたリソースの返却は別途必要です。
-
-### コンテキストを引き継ぐ
-
-- `StepWith` は `kont.Cont` が結果を返すか、最初の操作を要求するまで実行します。`StepExprWith` は `kont.Expr` に対して同じ処理を行います。コンテキストを付けずにサスペンションを取得するには `Step` または `StepExpr` を使います。
-- `ObserveSuspension` は既存のサスペンションにコンテキストを関連付けます。`MapContextSuspension` はコンテキストを変換し、`WithContextSuspension` は置き換えます。いずれも保留中の操作はそのままです。
-- `Resume` はコンテキストを引き継ぎます。`ResumeWith` はまず計算を進め、その後にコンテキストを変換します。計算が完了するステップでも同様です。再開に許可が必要であれば、**呼び出す前**に確認します。
-
-`Reify` は `Cont` を実行し、最初の結果または操作までの 1 回分の実行を取り出します。完了した結果は再利用できます。操作が保留中の場合は、コピーも `Reflect` を通した計算も同じ 1 回分の実行を共有します。これを 2 回ステップ実行すると panic が発生します。もう一度実行するには、再利用可能な元の計算に対して改めて `Reify` を呼びます。
-
-### 最新の状態を確認する
-
-[イベントの例](temporal_example_test.go)では、第 7 世代が実行可能な状態にあり、かつ同じ世代の前提となる処理が完了している必要があります。どちらのイベントが先に届いても構いません。サスペンションの所有者は [tempo](https://code.hybscloud.com/tempo) の `tempo.Both` で独立した 2 つの条件を組み合わせ、世代が一致するイベントだけを `state = state.Step(event)` で反映し、`state.Observe()` を `CheckSuspension` に渡します。
-
-| イベント | 判断 |
-|---|---|
-| 第 6 世代の前提処理が完了 | 古い完了通知を無視します。 |
-| 第 7 世代の準備が完了 | 同じ世代の完了通知を待ちます。 |
-| 第 7 世代の前提処理が完了 | 引き続き実行可能なら計算を再開し、`42` を得ます。 |
-
-コールバックから再入する場合も、条件を確認してから許可された操作を実行するまで、その条件が保たれるようにします。
-
-I/O 操作では、[takt](https://code.hybscloud.com/takt) に確認済みのビューを直接渡して操作を実行できます。セッションでは、[sess](https://code.hybscloud.com/sess) にビュー内のサスペンションと対応するエンドポイントを渡します。`iox.ErrWouldBlock` の場合、`takt.AdvanceSuspension` と `sess.Advance` は保留中の同じサスペンションを返します。再試行の前に最新の状態で条件を再確認します。応答を待つ間の所有権については[再開のガイド](agents/resume.md)を参照してください。
+応答がすでにある場合は、`step.ResumeIf` で渡してよいかを確認できます。`step.ResumeWhen` なら待機と最終的な拒否も区別できます。許可が得られなければ中断オブジェクトと応答は呼び出し側に残ります。[操作の再開](agents/resume.md)を参照してください。
 
 ## 要件
 
-`Req[C]` は `func(C) bool` 型の述語で、`Need` で評価します。`ReqExpr[C]` は論理式の構造をデータとして保持し、個々の述語には Go の関数を使います。この構造を評価するのが `NeedExpr` です。
+`Req[C]` はコンテキストに対する述語で、`req(ctx)` または `cove.Need(ctx, req)` で評価します。`bool` を返す `Cmd` はビューに対する要件です。`All` と `Any` は左から順に短絡評価します。引数なしで作った `All[C]()` の述語は常に `true` を、`Any[C]()` の述語は常に `false` を返します。
 
-| 条件 | 述語 | 式 |
-|---|---|---|
-| すべて成立 | `All` | `ExprAll` |
-| 少なくとも 1 つ成立 | `Any` | `ExprAny` |
-| 否定 | `Not` | `ExprNot` |
-| 常に真、常に偽 | `True`、`False` | `ExprTrue`、`ExprFalse` |
+渡したオペランドのスライスは、使い終わるまで変更しないでください。短絡評価で飛ばされる分岐でも、`nil` の述語や未設定の `expr.Req` は無効です。既定値は、述語なら `OrDefault`、式の木なら `expr.OrDefault` で指定します。
 
-どちらの形式も左から右へ短絡評価します。空の論理積は真、空の論理和は偽です。複数のオペランドを渡すと、コンストラクターは渡されたスライスを保持します。要件を使う間はその要素を変更しないでください。
-
-nil の `Req` と `ReqExpr` のゼロ値はどちらも真になります。`ReflectReq` は式を述語に変換します。`ReifyReq` は述語の内部構造を展開せず、1 つの原子として包みます。`ReifyReq` と `ExprAtom` には nil 以外の述語を渡してください。nil の原子を評価すると panic が発生します。
-
-操作に必要な事実を直接表す述語を選びます。結果がまだ分からない段階でも `Not(delivered)` は成立します。拒否が確認できた場合に限って再試行するには、拒否を示す情報が必要です。
+[変換の例](bridge_test.go)では、`kont.Reify` と `kont.Reflect` で計算の表現を変えます。`expr.Atom` と `Predicate()` で作った述語を使い、同じ応答を渡すために残り回数を 2 回確認します。条件を満たすのは 2 回目だけなので、計算は一度だけ再開します。
 
 ## 条件付きの値
 
-パケットを送るには、残り回数があり、かつ送信が許可されている必要があります。`Pullback` は整数に対する判定をコンテキストの残り回数フィールドに適用できるようにします。`Guard` は両方の要件をまとめてパケットに関連付け、`IntoView` は値を使う時点でその要件を確認します。
+パケットの送信には、残り回数と送信許可の両方が必要です。`Pullback` を使うと、整数に対する述語を `Budget` フィールドの判定に再利用できます。`Guard` は両方の要件をまとめてパケットに関連付け、`IntoView` は値を使う時点で要件を確認します。
 
 ```go
 type access struct {
@@ -147,35 +119,42 @@ if v, ok := packet.IntoView(ctx); ok {
 }
 ```
 
-どの条件を満たさなかったかを示すには、`Require` または `RequireExpr` で各条件に名前を付けます。`CheckRules` と `CheckRulesExpr` は最初の失敗で評価を止めます。この例では残り回数の確認に成功し、2 番目のルールが失敗として報告されます。
+`GuardRule` は名前付きの規則を値とともに保持します。`MapChecked` と `MapGuarded` はすぐに値を変換します。条件を満たさない場合に計算を省くには `ApplyIf` を使います。[要件の選択](agents/requirements.md)を参照してください。
+
+### 式の木と名前付きの規則
+
+`expr.Fold` で[木の各ノードを調べる](expr/req_test.go)ことができます。`Predicate()` は元の木を評価する関数を返します。繰り返し評価する場合、[`expr.Compile`](expr/compile_test.go) を使うと、オペランドのスライスを保持せずに評価順序と短絡評価の振る舞いを保てます。どちらも述語と、述語が取り込んだデータを共有します。
 
 ```go
 type access struct {
 	Budget  int
 	Enabled bool
 }
-funded := cove.ExprAtom(func(a access) bool { return a.Budget > 0 })
-enabled := cove.ExprAtom(func(a access) bool { return a.Enabled })
+funded := expr.Atom(func(a access) bool { return a.Budget > 0 })
+enabled := expr.Atom(func(a access) bool { return a.Enabled })
 ctx := access{Budget: 1}
-fmt.Println(cove.NeedExpr(ctx, cove.ExprAll(funded, enabled))) // false
+allowed := expr.Compile(expr.All(funded, enabled))
+fmt.Println(allowed(ctx)) // false
 
-budget := cove.RequireExpr("budget", funded)
-permission := cove.RequireExpr("permission", enabled)
-report := cove.CheckRulesExpr(ctx, budget, permission)
+budget := cove.Require("budget", funded.Predicate())
+permission := cove.Require("permission", enabled.Predicate())
+report := cove.CheckRules(ctx, budget, permission)
 fmt.Println(report.Failed, report.Checked) // permission 2
 ```
 
-`Guard` は `Checked` を返します。`GuardRule` は `Guarded` を返し、その `IntoView` の成否は `report.OK()` で確認できます。どちらも失敗時はビューのゼロ値を返します。`GuardExpr` と `GuardRuleExpr` はそれぞれ対応する式形式を受け取ります。
-
-`MapChecked` と `MapGuarded` は値を直ちに変換し、条件は評価せずに保持します。`PullbackChecked` と `PullbackGuarded` はコンテキストを適合させます。これらの関数には `Expr` 版もあります。[要件の選び方](agents/requirements.md)も参照してください。
+ここでは残り回数の条件を満たしていますが、送信許可がありません。`CheckRules` は最初に満たさなかった規則を報告し、その規則を含めて 2 件と数えます。満たさなかった規則をすべて順に記録するには `AppendFailures` を使います。
 
 ## ビューの操作
 
-`Observe(ctx, value)` は `View[C, A]` を作ります。`Ask` はコンテキストを、`Extract` は値を読み取ります。`Map` と `Replace` は返すビューの値を変更し、`MapContext` と `WithContext` はコンテキストを変更します。ビューのコピーは参照先のメモリを共有します。
+`Observe(ctx, value)` は `View[C, A]` を作ります。`Ask` はコンテキストを、`Extract` は値を読み取ります。`C` の型制約 `Ambient` も `A` の型制約 `Focus` も、任意の Go の型を受け付けます。
+
+返されるビューで、`Map` と `Replace` は値だけを、`MapContext` と `WithContext` はコンテキストだけを変更します。[パケットの例](example_test.go)では、`MapContext` で空き容量を、`Map` でペイロードのサイズを計算します。ビューのコピーは参照先のメモリを共有します。
 
 ## コマンド
 
-`Cmd[C, A, B]` は `View[C, A]` を読み取り、型 `B` の値を返します。`LiftCmd` は値だけを必要とする関数をコマンドに変換します。`Compose(format, increment)` では最初に値を 1 増やし、その新しい値と元の残り回数を使って文字列を組み立てます。
+`Cmd[C, A, B]` は `View[C, A]` を受け取り、型 `B` の値を返します。`cmd(v)` または `cove.Run(v, cmd)` で呼び出せます。`LiftCmd` は値だけを必要とする関数をコマンドに変換します。
+
+`Compose(format, increment)` は最初に `increment` を実行し、新しい値 `42` と元の残り回数 `8` を `format` に渡します。
 
 ```go
 v := cove.Observe(8, 41)
@@ -186,50 +165,82 @@ format := func(v cove.View[int, int]) string {
 fmt.Println(cove.Run(v, cove.Compose(format, increment))) // budget=8 value=42
 ```
 
-## ステップ添字付き Kripke モデル
+## 実行、待機、打ち切り
 
-コンテキストにどのような変化を許すかを記述するときは、コンテキストを一つの *世界* とみなします。`Preorder` は世界の間の反射的かつ推移的な関係を定めます。たとえば、バージョン番号は同じままか増加するものとします。
+`Decide(ready, possible)` は `ready` が成り立つと `Permit` を返します。操作を実行できるのはこの場合だけです。それ以外の場合は `possible` を調べます。`true` なら待機します（ゼロ値の `Hold`）。`false` なら今回の試行ではもう機会がありません（`Reject`）。ここでは時刻 3 にだけ送信できます。
 
 ```go
-order := cove.Preorder[int](func(w, next int) bool { return w <= next })
-started := cove.Force(order, func(w int) bool { return w > 0 })
-edge := cove.Transition[int]{Before: 0, After: 1}
-fmt.Println(cove.CheckTransition(order, edge))          // true
-fmt.Println(started.MonotoneAt(0, 1))                   // true
-fmt.Println(cove.CheckForcingTransition(started, edge)) // false
+type slot = cove.View[int, int]
+check := cove.Decide(
+	func(v slot) bool { return v.Ctx == v.Value },
+	func(v slot) bool { return v.Ctx <= v.Value },
+)
+for now := 2; now <= 4; now++ {
+	switch check(cove.Observe(now, 3)) {
+	case cove.Hold:
+		fmt.Println(now, "wait")
+	case cove.Permit:
+		fmt.Println(now, "send")
+	case cove.Reject:
+		fmt.Println(now, "expired")
+	}
+}
 ```
 
-0 から 1 への遷移は許されます。`MonotoneAt` が確認するのは含意です。バージョン 0 では `started` が偽なので、引き継ぐべき事実はありません。`CheckForcingTransition` は遷移が許され、**かつ**遷移の前後で事実が成立することを求めます。`CheckInvariantTransition` は前順序と述語を受け取って同じ判定を行います。`ForceExpr` は前順序と要件の式を組み合わせます。
+```text
+2 wait
+3 send
+4 expired
+```
 
-`ReflexiveAt` と `TransitiveAt` が調べるのは指定した入力だけです。モデル全体の法則は別途示す必要があります。`DiscreteWorlds` は Go の等値比較を使うため、すべての世界が自分自身と等しくなければなりません。`TotalWorlds` はすべての世界の組を許します。取り消される可能性のある許可は、その都度確認します。
+`Conjoin` は最初の `Reject` で、`Disjoin` は最初の `Permit` で評価を止めます。どちらも `Hold` の後は評価を続けます。
 
-### 再開回数を制限する
+時刻 0 に判定すると、時刻 1 から使える送信枠は `Hold`、時刻 1 に失効する許可は `Permit` になります。`Conjoin` の結果は `Hold` です。判定の前に[区間の共通部分を求める](example_test.go)と、重なりがないとわかり、すぐに `Reject` を返せます。
 
-`StepIndex` は経過時間とは独立した論理上の残りステップ数です。`StepWithIndex` と `StepExprWithIndex` は、計算がすぐに戻る場合も含め、最初の観測ではステップを消費しません。再開するたびに 1 ステップを消費します。この例では残りがゼロなら保留中の読み取りを破棄します。`ResumeTo` は指定した次の世界が現在の世界の拡張であることも確認します。
+`Choose` は選んだ分岐だけを実行します。`ApplyWhen` は `Permit` のときだけコマンドを実行します。`ExplainAll` と `ExplainAny` は、1 回の評価で[判定を決めた条件](example_test.go)を示します。
+
+[イベントの例](temporal_example_test.go)では、呼び出し側が古いイベントを除外します。`RefreshAfter` は [tempo](https://code.hybscloud.com/tempo) の状態を進め、新しい観測結果でビューを更新します。どちらの具体型も変わりません。操作を実行するまで観測結果が有効であることを保証し、変化があれば再度確認してください。再試行の手配と、受理済みの操作が使うリソースの解放は呼び出し側が担います。
+
+## ステップ添字付き Kripke モデル
+
+ここでいう世界とは、規則に従って変化するコンテキストです。`world.Preorder[C]` の `C` はコンテキストの型です。型制約 `cove.World` は Go のあらゆる型を受け入れます。呼び出し側は反射性と推移性を満たす関係を指定して、許される変化を定めます。この例ではバージョン番号は同じ値にとどまるか、増加します。
+
+```go
+order := world.Preorder[int](func(w, next int) bool { return w <= next })
+started := world.Force(order, func(w int) bool { return w > 0 })
+edge := world.Transition[int]{Before: 0, After: 1}
+fmt.Println(order.Extends(edge.Before, edge.After))       // true
+fmt.Println(started.Holds(edge.Before))                   // false
+fmt.Println(started.MonotoneAt(edge.Before, edge.After))  // true
+fmt.Println(started.HoldsAcross(edge.Before, edge.After)) // false
+```
+
+`MonotoneAt` は、遷移前に成り立つ要件が遷移後も成り立つかを調べます。バージョン 0 では `started` が偽なので、この含意は真です。`HoldsAcross` が真になるには、遷移が許され、かつ遷移の前後で要件が成り立つ必要があります。
+
+[再開回数を制限する](agents/worlds.md)場合、`world.Frontier` は単一の前順序を使い続けます。残りの再開回数は `f.Point().Index` で確認できます。最初の観測では回数を消費しません。操作を依頼する前に `CanResumeTo` を使うと、回数を減らさずに遷移の可否を確認できます。`ResumeTo` が成功するたびに、最後の応答も含めて 1 回分を消費します。
 
 ```go
 type readVersion struct{ kont.Phantom[int] }
-order := cove.Preorder[int](func(w, next int) bool { return w <= next })
-expr := kont.ExprPerform(readVersion{})
-value, step := cove.StepExprWithIndex(2, 1, expr)
-for !step.Completed() {
-	if step.Index.IsZero() {
-		step.Discard()
+order := world.Preorder[int](func(w, next int) bool { return w <= next })
+at := world.Point[int]{World: 2, Index: 1}
+value, f := world.StartExpr(order, at, kont.ExprPerform(readVersion{}))
+for !f.Completed() {
+	p := f.Ask()
+	if !f.CanResumeTo(p.World + 1) {
+		f.Discard()
 		return
 	}
-	version := step.Ask()
-	value, step = step.ResumeTo(order, version, version+1)
+	value, f = f.ResumeTo(p.World, p.World+1)
 }
-valid := cove.Relate(order, func(w int, n cove.StepIndex, v int) bool {
-	return 0 <= v && v <= w && n <= cove.StepIndex(w-v)
+valid := world.Relate(order, func(v world.IndexedView[int, int]) bool {
+	w, n := v.Ctx.World, v.Ctx.Index
+	return 0 <= v.Value && v.Value <= w && n <= kont.StepIndex(w-v.Value)
 })
-fmt.Println(value, step.Ask(), step.Index)                   // 2 3 0
-fmt.Println(cove.CheckCompletedRelation(step, value, valid)) // true
+fmt.Println(value, f.Point().World, f.Point().Index) // 2 3 0
+fmt.Println(valid.CheckCompleted(f, value))          // true
 ```
 
-読み取りはバージョン 2 を返し、世界はバージョン 3 に進み、残りステップ数はゼロになります。この関係では、読み取ったバージョンが非負で、現在のバージョンからその値を引いた差が `n` 以上であることを求めます。`CheckCompletedRelation` は、最終的な世界と添字で渡された値を検査します。計算が実際に返した結果を渡してください。
-
-`CheckRelation` は `IndexedView` を検査します。`WeakenIndexedView` と `WeakenIndexedSuspension` では、添字を維持するか小さくできます。`Later(r)` は添字ゼロで常に成立し、添字 `n+1` では `r` を添字 `n` で検査します。[遷移のガイド](agents/worlds.md)と[添字付きのテスト](kripke_test.go)も参照してください。
+この操作はバージョン 2 を読み取り、バージョン 3 で完了します。残りの再開回数はゼロです。`CheckCompleted` には同じ計算の実際の結果と最終的な `world.Frontier` を渡します。
 
 ## 形式的構造
 
@@ -243,7 +254,7 @@ fmt.Println(cove.CheckCompletedRelation(step, value, valid)) // true
 | 恒等律 | `Extend(v, ExtractCmd) ≈ v` |
 | 結合律 | `Extend(Extend(v, f), g) ≈ Extend(v, Compose(g, f))` |
 
-射影 `f: C → D` によって、`D` 上の要件を `C` 上に引き戻せます。述語と射影が純粋なら `Need(c, Pullback(p, f)) == Need(f(c), p)` が成立します。`ExprPullback` は `ExprAll`、`ExprAny`、`ExprNot` に対して分配されます。評価が到達する原子ごとに射影を呼び出すことがあります。
+射影 `f: C → D` によって、`D` 上の要件を `C` 上に引き戻せます。述語と射影が純粋なら `Pullback(p, f)(c) == p(f(c))` が成立します。`expr.Pullback` は `expr.All`、`expr.Any`、`expr.Not` に対して分配されます。評価時に各原子を訪れるたびに、射影を 1 回呼び出します。
 
 ## 対応環境
 

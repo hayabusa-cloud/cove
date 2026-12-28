@@ -5,10 +5,12 @@ Package cove pairs a value or suspended operation with the context a caller need
 ## Caller decisions
 
 - [Choose a requirement](agents/requirements.md) for a Boolean answer, a named failure or a value that needs checking before use.
-- [Resume a pending operation](agents/resume.md) when the current facts allow it. A refused check leaves the original suspension with its owner. All copies share one right to resume or discard it.
-- [Check a world transition](agents/worlds.md) when a fact should persist across steps or a computation has a finite logical bound.
+- [Resume a pending operation](agents/resume.md) when the current facts allow it. A refused check leaves the original suspension with its owner. All copies share one right to resume or discard it. Use `step.Answer` for a typed local reply and `step.ResumeWhen` to gate a reply you already have.
+- [Check a world transition](agents/worlds.md) when a fact should persist or a computation has a finite logical bound. Bind the order with `world.Start` or `world.StartExpr` and advance with `ResumeTo`.
 
 Keep the context stable from check through action, including during callbacks. The caller owns synchronization, scheduling, retries and resource release. Copies of views share referenced storage.
+
+[Migrate from v0.2.1](agents/migration.md) before updating callers. Resolve missing checks explicitly and keep a single order on each bounded trace.
 
 ## Working with the stack
 
@@ -23,13 +25,15 @@ For complex code tasks, use [Koto](https://code.hybscloud.com/Koto) to lift the 
 
 ## Check the examples
 
+The [bridge example](bridge_test.go) shows how one reusable predicate guards a single pending computation across retries.
+
 ```bash
-go test -run '^ExampleCheckSuspension(_temporal)?$' -v .
+go test -timeout=120s -run '^Example' -v ./...
 ```
 
 ## Contributing
 
-Use Go 1.27+ and black-box tests in `package cove_test`. Preserve caller control over synchronization and data ownership. Keep the five READMEs aligned with GoDoc and the examples. See [BENCHMARKS.md](BENCHMARKS.md) for comparable workloads and allocation checks.
+Use Go 1.27+ and black-box tests in each external test package. Keep the root free of production imports. Preserve caller control over synchronization and data ownership. Keep the five READMEs aligned with GoDoc and the examples. See [BENCHMARKS.md](BENCHMARKS.md) for comparable workloads and allocation checks.
 
 ```bash
 make check

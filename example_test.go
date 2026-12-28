@@ -11,204 +11,137 @@ import (
 	"code.hybscloud.com/kont"
 )
 
-func ExampleExtend() {
-	type ctx struct{ Budget int }
-	v := cove.Observe(ctx{Budget: 4}, 10)
-	next := cove.Extend(v, func(v cove.View[ctx, int]) int {
-		return v.Value + v.Ctx.Budget
-	})
-	fmt.Println(next.Extract())
-	// Output: 14
-}
+func ExampleMapContext() {
+	type window struct{ limit, used int }
+	packet := cove.Observe(window{limit: 8, used: 5}, "ping")
+	free := cove.MapContext(packet, func(w window) int { return w.limit - w.used })
+	fmt.Println(free.Ask(), free.Extract())
 
-func ExampleAll() {
-	type caps struct {
-		CanSubmit bool
-		HasToken  bool
-	}
-	req := cove.All(
-		func(c caps) bool { return c.CanSubmit },
-		func(c caps) bool { return c.HasToken },
-	)
-	fmt.Println(cove.Need(caps{CanSubmit: true, HasToken: true}, req))
-	// Output: true
-}
-
-func ExamplePullback() {
-	type runtime struct{ Budget int }
-	req := cove.Pullback(func(budget int) bool { return budget > 0 }, func(rt runtime) int {
-		return rt.Budget
-	})
-	fmt.Println(cove.Need(runtime{Budget: 2}, req))
-	// Output: true
-}
-
-func ExampleReifyReq() {
-	req := cove.Req[int](func(v int) bool { return v > 0 })
-	expr := cove.ReifyReq(req)
-	fmt.Println(cove.NeedExpr(1, expr))
-	fmt.Println(cove.NeedExpr(-1, expr))
+	size := cove.Map(free, func(payload string) int { return len(payload) })
+	fits := func(v cove.View[int, int]) bool { return v.Value <= v.Ctx }
+	fmt.Println(size.Extract(), fits(size))
+	fmt.Println(fits(size.WithContext(4)))
 	// Output:
+	// 3 ping
+	// 4 false
 	// true
-	// false
 }
 
-func ExampleReflectReq() {
-	type runtime struct {
-		Budget      int
-		CanDispatch bool
-	}
-	expr := cove.ExprAll(
-		cove.ExprAtom(func(r runtime) bool { return r.Budget > 0 }),
-		cove.ExprAtom(func(r runtime) bool { return r.CanDispatch }),
-	)
-	req := cove.ReflectReq(expr)
-	ctx := runtime{Budget: 2, CanDispatch: true}
-	fmt.Println(cove.NeedExpr(ctx, expr))
-	fmt.Println(cove.Need(ctx, req))
+func ExampleApplyIf() {
+	fits := func(v cove.View[int, string]) bool { return len(v.Value) <= v.Ctx }
+	left := func(v cove.View[int, string]) int { return v.Ctx - len(v.Value) }
+	fmt.Println(cove.ApplyIf(cove.Observe(3, "ping"), fits, left))
+	fmt.Println(cove.ApplyIf(cove.Observe(5, "ping"), fits, left))
 	// Output:
-	// true
-	// true
+	// 0 false
+	// 1 true
 }
 
-// Each turn allows one lookup. The second turn starts with the pending key.
-func ExampleCheckSuspension() {
-	type lookup struct {
-		kont.Phantom[string]
-		key string
-	}
-	get := func(key string) kont.Expr[string] {
-		return kont.ExprPerform(lookup{key: key})
-	}
-	records := map[string]string{"primary": "node-7", "node-7": "192.0.2.7"}
-	resolve := kont.ExprBind(get("primary"), get)
-	address, step := cove.StepExprWith(1, resolve)
+func ExampleCheckRules() {
+	open := cove.Require("open", func(credit int) bool { return credit >= 0 })
+	funded := cove.Require("credit", func(credit int) bool { return credit > 0 })
+	report := cove.CheckRules(0, open, funded)
+	fmt.Println(report.FailedRule(), report.Checked)
+	// Output:
+	// credit 2
+}
 
-	canRead := func(left int) bool { return left > 0 }
-	spend := func(left int) int { return left - 1 }
-	runTurn := func() {
-		for step.Suspension != nil {
-			checked, ok := cove.CheckSuspension(step.Ask(), step.Suspension, canRead)
-			if !ok {
-				return
-			}
-			key := checked.Op().(lookup).key
-			fmt.Println("lookup", key)
-			address, step = checked.ResumeWith(records[key], spend)
+func ExampleCombine() {
+	// A send needs credit and permission at the same tick.
+	type interval struct{ from, until int }
+	type send struct{ credit, grant interval }
+	common := cove.Combine(
+		func(v cove.View[int, send]) interval { return v.Value.credit },
+		func(v cove.View[int, send]) interval { return v.Value.grant },
+		func(a, b interval) interval { return interval{max(a.from, b.from), min(a.until, b.until)} },
+	)
+	decide := cove.Decide(
+		func(v cove.View[int, interval]) bool { return v.Value.from <= v.Ctx && v.Ctx < v.Value.until },
+		func(v cove.View[int, interval]) bool { return max(v.Ctx, v.Value.from) < v.Value.until },
+	)
+	check := cove.Compose(decide, common)
+	for _, end := range []int{1, 2} {
+		s := send{credit: interval{1, 2}, grant: interval{0, end}}
+		switch check(cove.Observe(0, s)) {
+		case cove.Reject:
+			fmt.Println("no overlap")
+		case cove.Hold:
+			fmt.Println("wait", check(cove.Observe(1, s)) == cove.Permit)
 		}
 	}
+	// Output:
+	// no overlap
+	// wait true
+}
 
-	runTurn()
-	if step.Suspension != nil {
-		fmt.Println("pending", step.Op().(lookup).key, "budget", step.Ask())
-		step = cove.WithContextSuspension(step, 1)
-		runTurn()
+// The dispatcher preserves partial progress while the same write is pending.
+func ExampleDecide_retry() {
+	type write struct {
+		kont.Phantom[int]
+		data string
 	}
-	fmt.Println(address, "budget", step.Ask(), "done", step.Suspension == nil)
-	// Output:
-	// lookup primary
-	// pending node-7 budget 0
-	// lookup node-7
-	// 192.0.2.7 budget 0 done true
-}
-
-func ExampleStepExprWith() {
-	type runtime struct{ Budget int }
-	type ping struct{ kont.Phantom[int] }
-
-	expr := kont.ExprBind(kont.ExprPerform(ping{}), func(v int) kont.Expr[int] {
-		return kont.ExprReturn(v + 1)
-	})
-
-	_, step := cove.StepExprWith(runtime{Budget: 2}, expr)
-	fmt.Println(step.Suspension != nil)
-	fmt.Println(step.Ask().Budget)
-	_, isPing := step.Op().(ping)
-	fmt.Println(isPing)
-	result, sv := step.Resume(41)
-	fmt.Println(result, sv.Suspension != nil)
-	// Output:
-	// true
-	// 2
-	// true
-	// 42 false
-}
-
-func ExampleStepExprWithIndex() {
-	type read struct{ kont.Phantom[int] }
-	run := func(credit cove.StepIndex, expr kont.Expr[int]) {
-		value, step := cove.StepExprWithIndex(42, credit, expr)
-		for !step.Completed() {
-			if step.Index.IsZero() {
-				step.Discard()
-				fmt.Println("out of credit")
+	type link struct {
+		credit int
+		closed bool
+	}
+	type attempt = cove.View[link, string]
+	admit := cove.Decide(
+		func(v attempt) bool { return !v.Ctx.closed && v.Ctx.credit > 0 && len(v.Value) > 0 },
+		func(v attempt) bool { return !v.Ctx.closed && len(v.Value) > 0 },
+	)
+	_, pending := kont.StepExpr(kont.ExprPerform(write{data: "ping"}))
+	offset := 0
+	for _, now := range []link{{credit: 2}, {}, {credit: 4}} {
+		data := pending.Op().(write).data
+		suffix := data[offset:]
+		switch admit(cove.Observe(now, suffix)) {
+		case cove.Reject:
+			pending.Discard()
+			return
+		case cove.Hold:
+			fmt.Println("waiting at", offset)
+		case cove.Permit:
+			n := min(now.credit, len(suffix))
+			fmt.Println("write", suffix[:n])
+			offset += n
+			if offset == len(data) {
+				total, next := pending.Resume(offset)
+				fmt.Println("total", total, "done", next == nil)
 				return
 			}
-			fmt.Println("read")
-			value, step = step.Resume(step.Ask())
 		}
-		fmt.Println("result", value)
 	}
-
-	readOnce := kont.ExprPerform(read{})
-	run(0, kont.ExprReturn(17))
-	run(1, readOnce)
-	run(1, kont.ExprThen(readOnce, readOnce))
+	pending.Discard()
 	// Output:
-	// result 17
-	// read
-	// result 42
-	// read
-	// out of credit
+	// write pi
+	// waiting at 2
+	// write ng
+	// total 4 done true
 }
 
-func ExampleGuardExpr() {
-	type runtime struct{ Budget int }
-	checked := cove.GuardExpr(
-		cove.ExprAtom(func(r runtime) bool { return r.Budget > 0 }),
-		"payload",
-	)
-	view, ok := checked.IntoView(runtime{Budget: 2})
-	fmt.Println(ok, view.Extract())
-	_, ok = checked.IntoView(runtime{Budget: 0})
-	fmt.Println(ok)
+func ExampleExplainAll() {
+	type grant struct {
+		credit  int
+		expired bool
+	}
+	type send = cove.View[grant, int]
+	credit := cove.Decide(func(v send) bool { return v.Value <= v.Ctx.credit }, cove.True[send]())
+	live := func(v send) bool { return !v.Ctx.expired }
+	check := cove.ExplainAll(credit, cove.Decide(live, live))
+	labels := []string{"credit", "grant"}
+	for _, g := range []grant{{credit: 1}, {credit: 1, expired: true}, {credit: 4}} {
+		report := check(cove.Observe(g, 4))
+		switch report.Decision {
+		case cove.Hold:
+			fmt.Println("wait for", labels[report.Index])
+		case cove.Reject:
+			fmt.Println("stop at", labels[report.Index])
+		case cove.Permit:
+			fmt.Println("send")
+		}
+	}
 	// Output:
-	// true payload
-	// false
-}
-
-func ExampleSuspensionView_ResumeWith() {
-	type runtime struct{ Budget int }
-	type ping struct{ kont.Phantom[int] }
-
-	expr := kont.ExprBind(kont.ExprPerform(ping{}), func(v int) kont.Expr[int] {
-		return kont.ExprReturn(v + 1)
-	})
-
-	_, step := cove.StepExprWith(runtime{Budget: 10}, expr)
-	fmt.Println("budget before", step.Ask().Budget)
-	result, next := step.ResumeWith(41, func(r runtime) runtime {
-		r.Budget--
-		return r
-	})
-	fmt.Println("budget after", next.Ask().Budget)
-	fmt.Println("result", result, "completed", next.Suspension == nil)
-	// Output:
-	// budget before 10
-	// budget after 9
-	// result 42 completed true
-}
-
-func ExampleCheckRuleExpr() {
-	type runtime struct{ Budget int }
-	rule := cove.RequireExpr("budget", cove.ExprAtom(func(r runtime) bool {
-		return r.Budget > 0
-	}))
-	report := cove.CheckRuleExpr(runtime{Budget: 5}, rule)
-	fmt.Println(report.OK())
-	report = cove.CheckRuleExpr(runtime{Budget: 0}, rule)
-	fmt.Println(report.OK(), report.Failed)
-	// Output:
-	// true
-	// false budget
+	// wait for credit
+	// stop at grant
+	// send
 }

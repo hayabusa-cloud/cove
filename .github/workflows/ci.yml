@@ -20,11 +20,16 @@ jobs:
         with:
           go-version: ${{ matrix.go-version }}
 
-      - name: Check formatting, modules, and vet
+      - name: Check formatting, modules, imports and vet
         run: make check
 
+      - name: Test without instrumentation
+        run: go test -timeout 120s ./...
+
       - name: Test with race detection
-        run: go test -timeout 120s -race -covermode=atomic -coverprofile=coverage.out ./...
+        run: |
+          go test -timeout 120s -race -covermode=atomic -coverprofile=coverage.out ./...
+          go tool cover -func=coverage.out | tail -1
 
       - name: Upload coverage
         uses: codecov/codecov-action@v7

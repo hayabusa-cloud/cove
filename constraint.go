@@ -4,15 +4,14 @@
 
 package cove
 
-// Ambient constrains ambient context type parameters.
+// Ambient names the context a [Req] tests or a [View] carries.
+// [MapContext] changes the context and preserves the focus.
 type Ambient interface{}
 
-// World constrains Kripke world type parameters.
-//
-// It is intentionally the same structural constraint as Ambient: Kripke worlds
-// in cove are ambient contexts viewed through preorder and forcing evidence, not
-// a separate runtime state plane.
-type World interface{}
-
-// Focus constrains type parameters that represent focused values.
+// Focus names a value observed under an ambient context.
+// [Map] changes the focus and preserves the context.
 type Focus interface{}
+
+// World names an ambient context interpreted under a preorder.
+// The caller supplies the order separately in [code.hybscloud.com/cove/world].
+type World interface{}

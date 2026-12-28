@@ -9,16 +9,24 @@ import (
 	"testing"
 
 	"code.hybscloud.com/cove"
+	"code.hybscloud.com/cove/expr"
+	"code.hybscloud.com/cove/step"
+	"code.hybscloud.com/cove/world"
 	"code.hybscloud.com/kont"
 	"code.hybscloud.com/tempo"
 )
 
 func TestTemporalRefusalAndRevocation(t *testing.T) {
-	ready := func(obs tempo.Pair[bool, temporalEvidence]) bool { return obs.Left }
-	completed := func(obs tempo.Pair[bool, temporalEvidence]) bool { return obs.Right.done }
-	req := cove.All(ready, completed)
-	expr := cove.ExprAll(cove.ExprAtom(ready), cove.ExprAtom(completed))
-	for _, expression := range []bool{false, true} {
+	ready := func(obs progress) bool { return obs.Left == cove.Permit }
+	completed := func(obs progress) bool { return obs.Right.done }
+	for _, req := range []cove.Req[progress]{
+		cove.All(ready, completed),
+		expr.All(expr.Atom(ready), expr.Atom(completed)).Predicate(),
+	} {
+		admit := cove.Decide(
+			func(v cove.View[progress, temporalValue]) bool { return req(v.Ctx) },
+			func(v cove.View[progress, temporalValue]) bool { return v.Ctx.Left != cove.Reject },
+		)
 		for _, events := range []struct{ first, second, last temporalEvent }{
 			{temporalReady, temporalComplete, temporalOther},
 			{temporalComplete, temporalReady, temporalOther},
@@ -31,40 +39,32 @@ func TestTemporalRefusalAndRevocation(t *testing.T) {
 				return kont.Pure(v)
 			})
 			state := tempo.Both(temporalArmed, temporalEvidence{})
-			_, susp := cove.Step(computation)
-			check := func() (cove.SuspensionView[tempo.Pair[bool, temporalEvidence], int], bool) {
-				if expression {
-					return cove.CheckSuspensionExpr(state.Observe(), susp, expr)
+			_, owner := step.Start(state.Observe(), computation)
+			check := func(want cove.Decision) {
+				t.Helper()
+				owner = owner.WithContext(state.Observe())
+				op := owner.Op().(temporalValue)
+				if got := admit(cove.Observe(owner.Ctx, op)); got != want || owner.PendingIf(req) != (want == cove.Permit) || calls != 0 || op.input != 41 {
+					t.Fatalf("events=%v: decision=%v, want %v, calls=%d, input=%d", events, got, want, calls, op.input)
 				}
-				return cove.CheckSuspension(state.Observe(), susp, req)
 			}
-			refused, ok := check()
-			if ok || refused.Suspension != nil || calls != 0 || susp.Op().(temporalValue).input != 41 {
-				t.Fatal("refusal consumed or advanced the owner")
-			}
+			check(cove.Hold)
 			state = state.Step(events.first)
-			if refused, ok := check(); ok || refused.Suspension != nil || calls != 0 {
-				t.Fatalf("one event admitted work: first=%v expression=%t", events.first, expression)
-			}
+			check(cove.Hold)
 			state = state.Step(events.second)
-			admitted, ok := check()
-			if !ok || admitted.Suspension != susp {
-				t.Fatalf("events=%v expression=%t: matching facts must admit the original suspension", events, expression)
-			}
+			check(cove.Permit)
 			state = state.Step(events.last)
-			checked, ok := check()
-			if ok != (events.last == temporalOther) {
-				t.Fatalf("events=%v expression=%t: allowed after final event=%t", events, expression, ok)
-			}
-			if !ok {
-				susp.Discard()
+			if events.last != temporalOther {
+				check(cove.Reject)
+				owner.Discard()
 				if calls != 0 {
 					t.Fatal("discard ran the continuation")
 				}
 				continue
 			}
-			op := checked.Op().(temporalValue)
-			value, next := checked.Resume(op.input + 1)
+			check(cove.Permit)
+			op := owner.Op().(temporalValue)
+			value, next := owner.Resume(op.input + 1)
 			if value != 42 || next.Suspension != nil || calls != 1 {
 				t.Fatal("admitted continuation did not complete once")
 			}
@@ -82,17 +82,17 @@ func TestTemporalCorrelationAndEvidence(t *testing.T) {
 		state = state.Step(e)
 	}
 	accept(6, temporalReady)
-	if state.Observe().Left {
+	if state.Observe().Left != cove.Hold {
 		t.Fatal("stale fact changed this incarnation")
 	}
 	accept(7, temporalReady)
 	accept(7, temporalReturned)
-	if obs := state.Observe(); !obs.Left || obs.Right.done || !obs.Right.returned {
+	if obs := state.Observe(); obs.Left != cove.Permit || obs.Right.done || !obs.Right.returned {
 		t.Fatal("non-data evidence was conflated with eligibility or completion")
 	}
 	accept(7, temporalCancel)
 	accept(7, temporalComplete)
-	if obs := state.Observe(); obs.Left || !obs.Right.done || !obs.Right.returned {
+	if obs := state.Observe(); obs.Left != cove.Reject || !obs.Right.done || !obs.Right.returned {
 		t.Fatal("eligibility loss erased completion evidence")
 	}
 	if temporalIdle.Observe() != temporalArmed.Observe() ||
@@ -110,7 +110,7 @@ func TestTemporalMapperOrder(t *testing.T) {
 			return kont.Pure(w)
 		})
 	})
-	_, owner := cove.StepWith(0, program)
+	_, owner := step.Start(0, program)
 	mapper := func(c int) int { order = append(order, "map"); return c + 1 }
 	_, next := owner.ResumeWith(2, mapper)
 	if next.Suspension == nil || next.Ctx != 1 {
@@ -125,12 +125,12 @@ func TestTemporalMapperOrder(t *testing.T) {
 
 func TestTemporalCompletedValues(t *testing.T) {
 	for _, value := range []*int{nil, new(42)} {
-		result, done := cove.StepWith(7, kont.Pure(value))
+		result, done := step.Start(7, kont.Pure(value))
 		if done.Suspension != nil || result != value || done.Ctx != 7 {
 			t.Fatal("completed pointer result was changed")
 		}
 	}
-	result, done := cove.StepWith(7, kont.Pure(0))
+	result, done := step.Start(7, kont.Pure(0))
 	if done.Suspension != nil || result != 0 {
 		t.Fatal("zero result must still complete")
 	}
@@ -142,16 +142,16 @@ func TestTemporalNilInterfaceResults(t *testing.T) {
 			for _, suspended := range []bool{false, true} {
 				program := kont.Pure(value)
 				if suspended {
-					program = kont.Bind(kont.Perform(ping{}), func(int) kont.Eff[any] {
+					program = kont.Bind(kont.Perform(temporalValue{}), func(int) kont.Eff[any] {
 						return kont.Pure(value)
 					})
 				}
 				var result any
-				var view cove.SuspensionView[int, any]
+				var view step.View[int, any]
 				if expression {
-					result, view = cove.StepExprWith(7, cove.Reify(program))
+					result, view = step.StartExpr(7, kont.Reify(program))
 				} else {
-					result, view = cove.StepWith(7, program)
+					result, view = step.Start(7, program)
 				}
 				if suspended {
 					if view.Suspension == nil {
@@ -168,19 +168,43 @@ func TestTemporalNilInterfaceResults(t *testing.T) {
 }
 
 func TestTemporalForcingBoundary(t *testing.T) {
-	eligibility := cove.Force(cove.TotalWorlds[temporalLife](), temporalLife.Observe)
+	eligibility := world.Force(world.Total[temporalLife](), func(s temporalLife) bool { return s.Observe() == cove.Permit })
 	if eligibility.MonotoneAt(temporalLive, temporalLive.Step(temporalExpire)) {
 		t.Fatal("revocable eligibility treated as persistent forcing")
 	}
-	leq := cove.Preorder[temporalEvidence](func(a, b temporalEvidence) bool {
+	leq := world.Preorder[temporalEvidence](func(a, b temporalEvidence) bool {
 		return (!a.done || b.done) && (!a.returned || b.returned)
 	})
-	settled := cove.Force(leq, func(s temporalEvidence) bool { return s.done })
+	settled := world.Force(leq, func(s temporalEvidence) bool { return s.done })
 	for _, s := range []temporalEvidence{{}, {done: true}, {returned: true}, {true, true}} {
 		for e := temporalArm; e <= temporalOther; e++ {
 			if !settled.MonotoneAt(s, s.Step(e)) {
 				t.Fatal("accumulated fixed-incarnation evidence lost persistence")
 			}
 		}
+	}
+}
+
+func TestRefreshAfter(t *testing.T) {
+	state := tempo.Both(temporalArmed, temporalEvidence{})
+	view := cove.Observe(state.Observe(), "send")
+	ready, v := cove.RefreshAfter(state, temporalReady, view)
+	if state.Observe() != view.Ask() || v.Ask().Left != cove.Permit || v.Ask() != ready.Observe() || v.Value != "send" {
+		t.Fatal("wrong observation or changed source")
+	}
+	_, pending := step.StartExpr(v.Ask(), kont.ExprPerform(temporalValue{input: 41}))
+	next, updated := cove.RefreshAfter(ready, temporalComplete, pending)
+	life, receipt := next.Parts()
+	if life != temporalLive || !receipt.done || updated.Ask() != next.Observe() || pending.Ask().Right.done || updated.Suspension != pending.Suspension {
+		t.Fatal("lost product state or claim")
+	}
+	result, done, handled := step.Answer(updated, func(q cove.View[progress, temporalValue]) int {
+		if !q.Ctx.Right.done {
+			t.Fatal("stale observation")
+		}
+		return q.Value.input + 1
+	})
+	if !handled || result != 42 || !done.Completed() {
+		t.Fatal("lost typed reply")
 	}
 }
