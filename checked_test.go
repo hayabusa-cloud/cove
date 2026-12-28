@@ -19,8 +19,8 @@ func TestCheckedIntoView(t *testing.T) {
 	if view.Ask() != 2 || view.Extract() != "ok" {
 		t.Fatalf("unexpected view: %#v", view)
 	}
-	if _, ok := checked.IntoView(0); ok {
-		t.Fatal("expected checked view failure")
+	if view, ok := checked.IntoView(-1); ok || view != (cove.View[int, string]{}) {
+		t.Fatalf("refused check returned %#v, %t", view, ok)
 	}
 	if mapped := cove.MapChecked(checked, func(s string) int { return len(s) }); mapped.Value != 2 || !mapped.Check(3) {
 		t.Fatalf("unexpected mapped checked: %#v", mapped)
@@ -60,9 +60,9 @@ func TestGuardedIntoView(t *testing.T) {
 	if !report.OK() || view.Extract() != 7 || view.Ask() != 1 {
 		t.Fatalf("unexpected guarded success: view=%#v report=%#v", view, report)
 	}
-	_, report = guarded.IntoView(0)
-	if report.OK() || report.Failed != "positive" {
-		t.Fatalf("unexpected guarded failure: %#v", report)
+	view, report = guarded.IntoView(-1)
+	if view != (cove.View[int, int]{}) || report != (cove.Report{Failed: "positive", Checked: 1}) {
+		t.Fatalf("refused guard returned %#v, %#v", view, report)
 	}
 	if got := report.FailedRule(); got != "positive" {
 		t.Fatalf("unexpected failed rule: %q", got)

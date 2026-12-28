@@ -2,119 +2,56 @@
 // Use of this source code is governed by a MIT-style
 // license that can be found in the LICENSE file.
 
-// Package cove pairs values and [kont] suspensions with explicit context
-// and checks requirements against that context.
+// Package cove checks what an explicit observation establishes about a
+// value or a proposed action. The caller supplies the facts and acts on
+// the result. The root package has no imports.
 //
-// For example, a worker may have enough budget for only one of two lookups.
-// [StepExprWith] pairs the first lookup with the budget. After its reply,
-// [SuspensionView.ResumeWith] advances to the second lookup and updates the
-// budget. If [CheckSuspension] refuses that lookup, the worker can keep it
-// pending and check again when the budget is replenished.
+// # Views and requirements
 //
-// # Context and ownership
+// [Observe] pairs a context with a value. In a [View], [Ambient] names
+// the context type C and [Focus] names the value type A. [Map] transforms
+// the value. [MapContext] transforms the context. [World] names a context
+// interpreted under a preorder. All three roles accept any Go type.
 //
-// A [View] pairs a value with context. A [SuspensionView] carries a pointer
-// to a suspension. Copies share referenced storage. Resuming or discarding
-// a suspension through any copy consumes it for all copies. Callers provide
-// synchronization and protect the checked condition through the action.
+// [Need] tests a [Req] on a context. [Run] applies a [Cmd] to a view.
+// Both evaluators work as the join in [Combine]. You can also call
+// req(ctx) or cmd(v) directly. [ExtractCmd] is the identity for [Compose].
+// A Boolean command is a requirement on that view. [Rule.Match] tests
+// a named rule and [Rule.Req] returns its predicate.
+// [Choose] runs one of two commands and [ApplyIf] skips
+// work when a check fails. Use [CheckRules] for the first failed rule
+// or [AppendFailures] to collect all failures in caller storage.
 //
-// The caller decides when to dispatch, retry or abandon an operation.
-// [code.hybscloud.com/tempo] can supply observations of event history.
-// [code.hybscloud.com/takt] dispatches operations and routes completions.
-// [code.hybscloud.com/iox] classifies I/O outcomes. [code.hybscloud.com/sess]
-// describes the exchanges allowed at each protocol endpoint.
+// Supply total, pure functions. A missing predicate is invalid. Choose
+// [True], [False] or [OrDefault] explicitly for optional configuration.
+// Views are shallow copies. Keep referenced data and captured state
+// stable throughout evaluation.
 //
-// # Values and requirements
+// # Admission
 //
-// A [Req] is a predicate on the context. A [ReqExpr] represents its Boolean
-// structure as data. Use [Rule] or [RuleExpr] to name a condition so that
-// [Report] can identify the first failure.
+// Use [Decide] when an action may have to wait. [Permit] establishes
+// permission now. [Reject] rules out every opportunity for this invocation,
+// including now. [Hold] leaves the question open. Only Permit authorizes
+// action. The caller defines which changes remain possible.
 //
-// [Guard] and [GuardExpr] pair a value with a requirement. Call
-// [Checked.IntoView] or [CheckedExpr.IntoView] to check it at the point of use.
-// For a named rule, [Guarded.IntoView] and [GuardedExpr.IntoView] return
-// a report alongside the view.
+// [Conjoin] and [Disjoin] combine decisions conservatively. If two checks
+// depend on the same time, credit or generation, [Combine] their facts
+// before deciding to retain that information. Use [Compose] to compute
+// a shared observation once before checking it. [ExplainAll] and
+// [ExplainAny] identify the check behind a decision in one pass.
+// [ApplyWhen] runs a command only on permission.
 //
-// A nil [Req] or a zero [ReqExpr] accepts any context. [ExprAtom] and
-// [ReifyReq] require non-nil predicates. [All], [Any], [ExprAll] and [ExprAny]
-// short-circuit from left to right and retain slices of multiple operands.
-// Leave those elements unchanged while the requirement is in use and
-// keep the context stable during each evaluation.
+// Keep the observation valid through the action. The caller owns any
+// reservation, retry, cancellation and release of accepted work.
 //
-// # Commands
+// # Related packages
 //
-// [Run] applies a [Cmd] to a view. Use [LiftCmd] to adapt a function
-// that only needs the value. [Compose] combines commands through [Extend],
-// preserving the original context. [ExtractCmd] is the identity command.
+// [RefreshAfter] advances a pure event history and refreshes a view.
+// Both the history and the view retain their concrete types.
 //
-// # Stepping a computation
-//
-// [StepWith] and [StepExprWith] evaluate a computation to its first return
-// or operation. Use [ObserveSuspension] to attach context to an existing
-// suspension. [MapContextSuspension] and [WithContextSuspension] change the
-// context without advancing the computation.
-//
-// A nil [SuspensionView.Suspension] in the returned view marks completion.
-// Both pending and completed steps can return the zero value of A. A nil
-// completed payload yields the zero value of A, and an interface holding
-// a typed nil retains its dynamic type. [SuspensionView.Ask] still returns
-// the carried context on completion.
-//
-// [CheckSuspension] and [CheckSuspensionExpr] test the context even if the
-// suspension is nil. Refusal returns a zero view and leaves the original
-// suspension with its owner. To retry, refresh the context and check again.
-// For independent conditions, step [code.hybscloud.com/tempo.Both] on each
-// matching event and pass its current observation to the check.
-//
-// Inspect [SuspensionView.Op] while pending. Check revocable permissions
-// before acting. [SuspensionView.Resume] takes the reply and preserves
-// the context. [SuspensionView.ResumeWith] maps context after advancement,
-// including completion. Keep the returned successor.
-//
-// [SuspensionView.Discard] consumes the suspension. The caller still handles
-// completion of external requests and release of borrowed resources.
-//
-// # Step-indexed Kripke evidence
-//
-// A [World] represents a context. A caller-supplied [Preorder] describes
-// how it may change. [CheckTransition] checks a supplied edge. [Force]
-// and [ForceExpr] pair requirements with the order. [Forcing.MonotoneAt]
-// tests preservation of an existing fact along an allowed edge.
-// [CheckForcingTransition] and [CheckInvariantTransition] require an
-// allowed edge and the fact at both endpoints. These are local checks.
-//
-// [IndexedView] and [IndexedSuspensionView] carry finite logical credit.
-// [StepWithIndex] and [StepExprWithIndex] preserve the initial credit.
-// Each indexed resume spends one unit. [IndexedSuspensionView.ResumeTo]
-// checks the supplied world extension before resuming. Callers obtain
-// fresh observations and enforce deadlines separately.
-//
-// A [Relation] pairs a preorder with an [Indexed] predicate on a world,
-// a [StepIndex] and a value. [Later] holds at zero and checks the original
-// relation at n for index n+1. Use [CheckRelation] on an indexed view
-// or [CheckCompletedRelation] with the actual result after completion.
-//
-// # Bridge helpers
-//
-// [Step] and [StepExpr] return a bare suspension, nil on completion.
-// [Reify] captures one invocation. [Reflect] shares it while pending.
-// [ReifyReq] wraps a non-nil predicate as a single atom. [ReflectReq]
-// builds a predicate that evaluates an expression.
-//
-// # Laws
-//
-// The laws below assume pure, total callbacks and stable context. The symbol
-// ≈ denotes observational equality, including for slices and functions.
-// ExprPullback may apply its context projection to each visited atom. Bind
-// composite requirements before the evaluation path when their construction
-// cost should be excluded from that path.
-//
-//   - [Duplicate](v).Extract() ≈ v
-//   - [Extend](v, [ExtractCmd]) ≈ v
-//   - [Extend]([Extend](v, f), g) ≈ [Extend](v, [Compose](g, f))
-//   - [Compose](g, f)(v) ≈ g([Extend](v, f))
-//   - [Compose]([ExtractCmd], f) ≈ f and [Compose](g, [ExtractCmd]) ≈ g
-//   - NeedExpr(ctx, [ReifyReq](req)) == [Need](ctx, req), when req != nil
-//   - [Need](ctx, [ReflectReq](expr)) == [NeedExpr](ctx, expr)
-//   - [ExprPullback] distributes over [ExprNot], [ExprAll], and [ExprAny]
+// [code.hybscloud.com/cove/expr] stores, folds and compiles Boolean expressions.
+// [code.hybscloud.com/cove/step] carries context with a kont suspension.
+// [code.hybscloud.com/cove/world] checks persistence and tracks bounded
+// resumption under a fixed preorder. Use [code.hybscloud.com/cove/world.Start]
+// or [code.hybscloud.com/cove/world.StartExpr] to bind the order before stepping.
 package cove

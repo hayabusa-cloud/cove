@@ -9,7 +9,7 @@ on:
     inputs:
       bench:
         description: Benchmark filter
-        default: '^Benchmark(Temporal|ForcingTransition)'
+        default: '^Benchmark(Admission|Temporal|ForcingTransition|Frontier|Weakening|ExprCompile)'
         type: string
       benchtime:
         description: Duration per benchmark
@@ -54,5 +54,5 @@ jobs:
 
       - name: Measure
         run: >-
-          go test -mod=readonly -run '^$' -bench "${BENCH:-^Benchmark(Temporal|ForcingTransition)}"
-          -benchmem -benchtime="${BENCHTIME:-200ms}" -count="${COUNT:-10}" -timeout=120s .
+          go test -mod=readonly -run '^$' -bench "${BENCH:-^Benchmark(Admission|Temporal|ForcingTransition|Frontier|Weakening|ExprCompile)}"
+          -benchmem -benchtime="${BENCHTIME:-200ms}" -count="${COUNT:-10}" -timeout=120s ./...
