@@ -16,8 +16,9 @@ cat "$consumer/go.mod" > "$mod"
 for dir in "$cove" "$@"; do
     path=$(cd "$dir" && pwd -P)
     test -f "$path/go.mod" || { echo "missing $path/go.mod" >&2; exit 1; }
-    name=$(go -C "$path" list -mod=readonly -m)
-    go -C "$consumer" mod edit -modfile="$mod" -replace="$name=$path"
+    # Read the checkout's own manifest even if GOFLAGS selects another one.
+    name=$(go -C "$path" list -modfile=go.mod -mod=readonly -json=false -m)
+    go -C "$consumer" mod edit -modfile="$mod" -json=false -replace="$name=$path"
     printf '%s %s\n' "$name" "$path" >> "$tmp/checkouts"
 done
 
@@ -32,7 +33,7 @@ go -C "$consumer" mod tidy -modfile="$mod"
 
 # A replacement can go unused or be superseded by another checkout.
 go -C "$consumer" list -modfile="$mod" -mod=readonly -buildvcs=false -deps -test \
-    -f '{{with .Module}}{{.Path}} {{.Dir}}{{end}}' ./... > "$tmp/modules"
+    -json=false -f '{{with .Module}}{{.Path}} {{.Dir}}{{end}}' ./... > "$tmp/modules"
 while IFS= read -r checkout; do
     if ! grep -Fxq -e "$checkout" "$tmp/modules"; then
         echo "$consumer test build does not include $checkout" >&2

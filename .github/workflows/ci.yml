@@ -26,6 +26,15 @@ jobs:
       - name: Test without instrumentation
         run: go test -timeout 120s ./...
 
+      - name: Test the bridge example from a consumer module
+        if: matrix.go-version == '1.27.x'
+        run: |
+          consumer=$(mktemp -d)
+          cp go.mod bridge_test.go "$consumer/"
+          go -C "$consumer" mod edit -module=example.org/consumer
+          GOFLAGS="-json -modfile=$consumer/go.mod" GOPROXY=off sh .github/check-consumer.sh "$consumer"
+          test ! -e "$consumer/go.sum"
+
       - name: Test with race detection
         run: |
           go test -timeout 120s -race -covermode=atomic -coverprofile=coverage.out ./...

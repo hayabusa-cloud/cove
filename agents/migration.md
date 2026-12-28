@@ -62,9 +62,9 @@ See [requirements](requirements.md), [pending replies](resume.md) and [world tra
 
 ## Check a consumer before release
 
-From the parent of sibling checkouts, pass the consumer first, followed by its local dependencies. The [consumer check](../.github/check-consumer.sh) selects this cove checkout automatically. It disables workspace mode and tidies a temporary module file. Before testing in read-only module mode, it checks that the test build uses cove and every supplied checkout. The check fails if a checkout goes unused or two directories supply the same module.
+From the parent of sibling checkouts, pass the consumer first, followed by its local dependencies. The [consumer check](../.github/check-consumer.sh) selects this cove checkout automatically. It disables workspace mode and reads each checkout's `go.mod` even when `GOFLAGS` specifies an alternate module file. It tidies a temporary copy of the consumer's manifest and checks that the test build uses cove and every supplied checkout. The check fails if a checkout goes unused or two directories supply the same module.
 
-Use the consumer's usual Go toolchain and runtime prerequisites. Set `GOFLAGS` to include any build tags needed to select those dependencies. For a focused check, add a test filter such as `-run=TestGuardOrder`.
+Use the consumer's usual Go toolchain and runtime prerequisites. Tests run in read-only module mode. Set `GOFLAGS` to include any build tags needed to select those dependencies. For a focused urex check with JSON results, use `GOFLAGS='-run=^TestGuardOrder$ -json'`.
 
 ```sh
 sh cove/.github/check-consumer.sh ./urex
