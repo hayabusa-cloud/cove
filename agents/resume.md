@@ -13,7 +13,11 @@ Use [step](../step/step.go) to carry context with an operation. `Start` accepts 
 
 After correlating an event, `state, pending = cove.RefreshAfter(state, event, pending)` steps a pure history once and puts the new observation on the same pending claim. Both concrete types survive. An ordinary `cove.View` works too. Keep the returned pair together.
 
-Use `op, ok := step.Match[lookup](pending)` to inspect a typed operation without consuming it. For an immediate local answer, [step.Answer](../step/example_test.go) infers the operation and reply types from a command. A mismatch or completed view skips the command and returns the original carrier. A match runs the command before claiming the continuation. Keep exclusive ownership throughout. A successful answer can expose another operation.
+Use `op, ok := step.Match[lookup](pending)` to inspect a typed operation without consuming it. For an immediate local answer, pass a pure command to [step.Answer](../step/example_test.go). On completion or an operation type mismatch, it skips the command and returns the original carrier. A match runs the command before claiming the continuation. Keep exclusive ownership throughout. A successful answer can expose another operation.
+
+Supply the reply expected where the computation suspended. For example, `kont.ThrowError[E, T]` and `kont.ExprThrowError[E, T]` both expose `kont.Throw[E]`, which omits `T`. The command must return a `kont.Resumed` carrying a value of type `T`. See [two throw sites with the same final result type](../step/answer_test.go).
+
+With a `step.View`, a panic in the reply command leaves the suspension pending. If `Resume` panics on a wrong reply, it has already claimed the suspension. Never retry that handle.
 
 For a wrapper `S` embedding `step.View`, implement `WithContext(C) S` for refresh and `Resume(kont.Resumed) (A, S)` for reply delivery. The embedded methods return a plain view, so they cannot preserve the wrapper. See how the [wrapper test](../step/answer_test.go) satisfies `step.Resumable[S, A]` and keeps a reply count across steps.
 

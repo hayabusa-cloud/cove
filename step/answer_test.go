@@ -82,6 +82,39 @@ func TestAnswer(t *testing.T) {
 	expectPanic(t, func() { next.Resume("duplicate") })
 }
 
+func TestAnswerThrow(t *testing.T) {
+	// Both computations expose the same Throw and return int.
+	// Their respective throw sites expect an int and a string.
+	_, count := step.Start("fallback", kont.ThrowError[string, int]("missing"))
+	missing := kont.ExprThrowError[string, string]("missing")
+	_, text := step.StartExpr("fallback", kont.ExprMap(missing, func(s string) int { return len(s) }))
+
+	n, done, ok := step.Answer(count, func(cove.View[string, kont.Throw[string]]) kont.Resumed {
+		return 42
+	})
+	if !ok || !done.Completed() || n != 42 {
+		t.Fatal("lost integer reply")
+	}
+	n, done, ok = step.Answer(text, func(q cove.View[string, kont.Throw[string]]) kont.Resumed {
+		return q.Ctx
+	})
+	if !ok || !done.Completed() || n != len("fallback") {
+		t.Fatal("lost string reply")
+	}
+}
+
+func TestAnswerWrongThrowReplyConsumesClaim(t *testing.T) {
+	_, pending := step.Start("fallback", kont.ThrowError[string, int]("missing"))
+	expectPanic(t, func() {
+		step.Answer(pending, func(q cove.View[string, kont.Throw[string]]) kont.Resumed {
+			return q.Ctx // The operation matches, but this throw expects an int.
+		})
+	})
+	if pending.Extract().TryDiscard() {
+		t.Fatal("wrong reply left the suspension available for retry")
+	}
+}
+
 func TestResumeWhen(t *testing.T) {
 	_, v := step.Start(7, kont.Perform(item{key: 1}))
 	s := tracked{View: v}

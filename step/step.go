@@ -14,7 +14,8 @@ import (
 )
 
 // Resumable requires Resume to return a successor of the same type S.
-// A is the computation's result type. Each operation determines its reply type.
+// A is the computation's result type. Supply the reply expected at the
+// suspension site. See [Answer] for operations with an erased reply type.
 type Resumable[S Resumable[S, A], A cove.Focus] interface {
 	Resume(kont.Resumed) (A, S)
 }
