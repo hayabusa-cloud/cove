@@ -31,10 +31,14 @@ func Match[O kont.Op[O, R], S Observer[C], C cove.Ambient, R kont.Resumed](v S) 
 }
 
 // Answer computes and delivers one immediate reply when [Match] succeeds.
-// Operation O determines the reply type R. The computation determines
-// the result type A. On completion or mismatch Answer returns zero, v
+// On completion or an operation type mismatch, Answer returns zero, v
 // unchanged and false without calling reply. On success it returns the
 // result, successor and true. Check the successor for completion.
+//
+// O.OpResult declares the reply type R. For [kont.Throw], R is [kont.Resumed].
+// Return a value of the type expected at the throw site, which can differ
+// from the final result type A. A wrong reply can panic after Resume claims
+// the suspension.
 //
 // Supply a pure, non-nil reply and hold exclusive ownership through resumption.
 // The callback runs before the claim. Use [ResumeWhen] for an existing reply.
